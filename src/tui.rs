@@ -2497,8 +2497,8 @@ impl App {
                             None => "",
                         };
                         let meta = match fs::metadata(&expanded) {
-                            Ok(m) => format!("local · {pdf_tag}{}", format_bytes(m.len())),
-                            Err(_) => format!("local · {pdf_tag}missing"),
+                            Ok(m) => format!("local · {pdf_tag}({})", format_bytes(m.len())),
+                            Err(_) => format!("local · {pdf_tag}(missing)"),
                         };
                         let meta_style = if !pdf_tag.is_empty() && !pdf_tag.contains("missing") {
                             Style::new().fg(chrome.accent)
