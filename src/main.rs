@@ -1,4 +1,5 @@
 mod appearance;
+mod cache;
 mod config;
 mod fake;
 mod model;
