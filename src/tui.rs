@@ -129,11 +129,18 @@ enum OutlineRow {
     Section {
         section_id: u64,
         name: String,
+        summary: String,
         module_count: usize,
         done_count: usize,
         done: bool,
         is_current_week: bool,
         collapsed: bool,
+    },
+    SummaryLine {
+        section_id: u64,
+        section_name: String,
+        full_summary: String,
+        line: String,
     },
     Module {
         section_id: u64,
@@ -1289,8 +1296,9 @@ impl App {
                     .collect()
             };
 
-            let section_matches =
-                query.is_empty() || section.name.to_ascii_lowercase().contains(&query);
+            let section_matches = query.is_empty()
+                || section.name.to_ascii_lowercase().contains(&query)
+                || section.summary.to_ascii_lowercase().contains(&query);
             if !section_matches && matching_modules.is_empty() && matching_locals.is_empty() {
                 continue;
             }
@@ -1311,6 +1319,7 @@ impl App {
             rows.push(OutlineRow::Section {
                 section_id: section.id,
                 name: section.name.clone(),
+                summary: section.summary.clone(),
                 module_count: item_ids.len(),
                 done_count,
                 done: section_done,
@@ -1319,6 +1328,32 @@ impl App {
             });
 
             if !collapsed {
+                if !section.summary.trim().is_empty() {
+                    const MAX_PREVIEW_LINES: usize = 6;
+                    let summary_lines: Vec<&str> = section
+                        .summary
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .collect();
+                    let truncated = summary_lines.len() > MAX_PREVIEW_LINES;
+                    for line in summary_lines.iter().take(MAX_PREVIEW_LINES) {
+                        rows.push(OutlineRow::SummaryLine {
+                            section_id: section.id,
+                            section_name: section.name.clone(),
+                            full_summary: section.summary.clone(),
+                            line: (*line).to_owned(),
+                        });
+                    }
+                    if truncated {
+                        rows.push(OutlineRow::SummaryLine {
+                            section_id: section.id,
+                            section_name: section.name.clone(),
+                            full_summary: section.summary.clone(),
+                            line: "… (Enter to read full description)".to_owned(),
+                        });
+                    }
+                }
                 let modules_to_show = if !query.is_empty() && !matching_modules.is_empty() {
                     matching_modules
                 } else if query.is_empty() || section_matches {
@@ -1727,7 +1762,7 @@ impl App {
             };
 
             match key.code {
-                KeyCode::Char('e') => {
+                KeyCode::Char('e') if !path.as_os_str().is_empty() => {
                     self.pending_editor = Some(path);
                 }
                 KeyCode::Char('p') => {
@@ -1740,10 +1775,12 @@ impl App {
                         self.open_or_link_companion_pdf(section_id, entry_id, true);
                     }
                 }
-                KeyCode::Char('o') => match downloads::open_with_xdg(&path.to_string_lossy()) {
-                    Ok(()) => self.status = format!("Opened {filename}"),
-                    Err(err) => self.status = format!("xdg-open failed: {err}"),
-                },
+                KeyCode::Char('o') if !path.as_os_str().is_empty() => {
+                    match downloads::open_with_xdg(&path.to_string_lossy()) {
+                        Ok(()) => self.status = format!("Opened {filename}"),
+                        Err(err) => self.status = format!("xdg-open failed: {err}"),
+                    }
+                }
                 _ => {}
             }
             return;
@@ -2210,6 +2247,7 @@ impl App {
                 if let Some(row) = self.selected_row.selected().and_then(|idx| rows.get(idx)) {
                     let section_id = match row {
                         OutlineRow::Section { section_id, .. }
+                        | OutlineRow::SummaryLine { section_id, .. }
                         | OutlineRow::Module { section_id, .. }
                         | OutlineRow::LocalFile { section_id, .. } => *section_id,
                     };
@@ -2222,7 +2260,12 @@ impl App {
                         OutlineRow::Section {
                             section_id, name, ..
                         } => (*section_id, name.clone()),
-                        OutlineRow::Module {
+                        OutlineRow::SummaryLine {
+                            section_id,
+                            section_name,
+                            ..
+                        }
+                        | OutlineRow::Module {
                             section_id,
                             section_name,
                             ..
@@ -2332,6 +2375,13 @@ impl App {
                         } => {
                             self.toggle_section_done(*section_id, name);
                         }
+                        OutlineRow::SummaryLine {
+                            section_id,
+                            section_name,
+                            ..
+                        } => {
+                            self.toggle_section_done(*section_id, section_name);
+                        }
                         OutlineRow::Module {
                             section_id, module, ..
                         } => {
@@ -2353,6 +2403,14 @@ impl App {
                         } => {
                             let jobs = self.section_download_jobs(*section_id, name);
                             self.download_batch(jobs, name.clone());
+                        }
+                        OutlineRow::SummaryLine {
+                            section_id,
+                            section_name,
+                            ..
+                        } => {
+                            let jobs = self.section_download_jobs(*section_id, section_name);
+                            self.download_batch(jobs, section_name.clone());
                         }
                         OutlineRow::Module {
                             section_id,
@@ -2387,8 +2445,46 @@ impl App {
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') if count > 0 => {
                 if let Some(row) = self.selected_row.selected().and_then(|idx| rows.get(idx)) {
                     match row {
-                        OutlineRow::Section { section_id, .. } => {
-                            self.toggle_section(*section_id);
+                        OutlineRow::Section {
+                            section_id,
+                            name,
+                            summary,
+                            module_count,
+                            ..
+                        } => {
+                            if *module_count == 0 && !summary.trim().is_empty() {
+                                self.view = ContentView::TextPreview {
+                                    section_id: *section_id,
+                                    section_name: name.clone(),
+                                    module: None,
+                                    local_entry_id: None,
+                                    selected_file: 0,
+                                    filename: name.clone(),
+                                    path: PathBuf::new(),
+                                    content: summary.clone(),
+                                    scroll: 0,
+                                };
+                            } else {
+                                self.toggle_section(*section_id);
+                            }
+                        }
+                        OutlineRow::SummaryLine {
+                            section_id,
+                            section_name,
+                            full_summary,
+                            ..
+                        } => {
+                            self.view = ContentView::TextPreview {
+                                section_id: *section_id,
+                                section_name: section_name.clone(),
+                                module: None,
+                                local_entry_id: None,
+                                selected_file: 0,
+                                filename: section_name.clone(),
+                                path: PathBuf::new(),
+                                content: full_summary.clone(),
+                                scroll: 0,
+                            };
                         }
                         OutlineRow::Module {
                             section_id,
@@ -3098,6 +3194,14 @@ impl App {
                             row_width,
                         );
                         ListItem::new(line).style(style)
+                    }
+                    OutlineRow::SummaryLine { line, .. } => {
+                        let rendered = Line::from(vec![
+                            Span::raw("    "),
+                            Span::styled("│ ", Style::new().fg(chrome.border)),
+                            Span::styled(line.clone(), Style::new().fg(chrome.muted)),
+                        ]);
+                        ListItem::new(rendered).style(style)
                     }
                     OutlineRow::Module { module, done, .. } => {
                         let meta = module_summary_suffix(module);
