@@ -41,7 +41,7 @@ use crate::{
     paths, preview,
     session::Session,
     settings::{Settings, SettingsAction},
-    state::{self, LocalEntry, LocalState},
+    state::{self, LocalEntry, LocalState, Score},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,6 +116,10 @@ enum LocalModalMode {
         entry_name: String,
         open_after: bool,
     },
+    SetMarks {
+        section_id: u64,
+        section_name: String,
+    },
 }
 
 struct AddLocalModal {
@@ -155,6 +159,7 @@ enum OutlineRow {
         module_count: usize,
         done_count: usize,
         done: bool,
+        score: Option<Score>,
         is_current_week: bool,
         collapsed: bool,
     },
@@ -1478,6 +1483,7 @@ impl App {
                 module_count: item_ids.len(),
                 done_count,
                 done: section_done,
+                score: self.local_state.section_score(section.id),
                 is_current_week,
                 collapsed,
             });
@@ -1903,7 +1909,9 @@ impl App {
                 self.add_local_modal = None;
             }
             KeyCode::Tab => {
-                complete_local_path(&mut modal.input, &mut modal.hint);
+                if !matches!(modal.mode, LocalModalMode::SetMarks { .. }) {
+                    complete_local_path(&mut modal.input, &mut modal.hint);
+                }
             }
             KeyCode::Backspace => {
                 modal.input.pop();
@@ -1994,6 +2002,33 @@ impl App {
                         } else {
                             self.status = format!("Linked PDF for {entry_name}: {raw}");
                         }
+                    }
+                    LocalModalMode::SetMarks {
+                        section_id,
+                        section_name,
+                    } => {
+                        let section_id = *section_id;
+                        let section_name = section_name.clone();
+                        if raw.is_empty() {
+                            self.local_state.set_section_score(section_id, None);
+                            self.persist_local_state();
+                            self.add_local_modal = None;
+                            self.status = format!("Cleared marks for {section_name}");
+                            return;
+                        }
+                        let Some(score) = Score::parse(&raw) else {
+                            modal.hint =
+                                "Expected earned/max (e.g. 8/10 or 7.5/10), or empty to clear"
+                                    .into();
+                            return;
+                        };
+                        self.local_state.set_section_score(section_id, Some(score));
+                        self.persist_local_state();
+                        self.add_local_modal = None;
+                        self.status = format!(
+                            "Saved marks for {section_name}: {} pts",
+                            score.format_short()
+                        );
                     }
                 }
             }
@@ -2659,6 +2694,39 @@ impl App {
                             scroll: 0,
                         };
                     }
+                }
+            }
+            KeyCode::Char('m') if count > 0 => {
+                if let Some(row) = self.selected_row.selected().and_then(|idx| rows.get(idx)) {
+                    let (section_id, section_name) = match row {
+                        OutlineRow::Section {
+                            section_id, name, ..
+                        } => (*section_id, name.clone()),
+                        OutlineRow::Module {
+                            section_id,
+                            section_name,
+                            ..
+                        }
+                        | OutlineRow::LocalFile {
+                            section_id,
+                            section_name,
+                            ..
+                        } => (*section_id, section_name.clone()),
+                    };
+                    let initial = self
+                        .local_state
+                        .section_score(section_id)
+                        .map(Score::format_short)
+                        .unwrap_or_default();
+                    self.add_local_modal = Some(AddLocalModal {
+                        mode: LocalModalMode::SetMarks {
+                            section_id,
+                            section_name,
+                        },
+                        input: initial,
+                        hint: "Format: earned/max (e.g. 8/10 or 7.5/10), leave empty to clear"
+                            .into(),
+                    });
                 }
             }
             KeyCode::Char('a') if count > 0 => {
@@ -3424,7 +3492,25 @@ impl App {
         };
 
         let header_title = match self.active_course() {
-            Some(course) => format!(" {} — {} ", course.shortname, course.fullname),
+            Some(course) => {
+                let section_ids: Vec<u64> = self
+                    .sections
+                    .get(&course.id)
+                    .map(|secs| secs.iter().map(|s| s.id).collect())
+                    .unwrap_or_default();
+                if let Some(total) = self.local_state.total_score(&section_ids) {
+                    let pct = ((total.earned / total.max) * 100.0).round() as i64;
+                    format!(
+                        " {} — {}  [{} pts · {}%] ",
+                        course.shortname,
+                        course.fullname,
+                        total.format_short(),
+                        pct
+                    )
+                } else {
+                    format!(" {} — {} ", course.shortname, course.fullname)
+                }
+            }
             None => format!(" {} ", self.site_label),
         };
 
@@ -3692,6 +3778,7 @@ impl App {
                         module_count,
                         done_count,
                         done,
+                        score,
                         is_current_week,
                         collapsed,
                         ..
@@ -3716,27 +3803,24 @@ impl App {
                         } else {
                             Style::new().fg(chrome.text).add_modifier(Modifier::BOLD)
                         };
-                        let status_label = if is_description_only {
-                            if *done {
-                                "info ✓".to_owned()
-                            } else {
-                                "info".to_owned()
-                            }
+                        let mut parts: Vec<String> = Vec::new();
+                        if *is_current_week {
+                            parts.push("this week".to_owned());
+                        }
+                        if let Some(s) = score {
+                            parts.push(format!("{} pts", s.format_short()));
+                        }
+                        if is_description_only {
+                            parts.push(if *done { "info ✓" } else { "info" }.to_owned());
                         } else if *done && *module_count > 0 {
-                            format!("{done_count}/{module_count} ✓")
+                            parts.push(format!("{done_count}/{module_count} ✓"));
                         } else if *done {
-                            "✓".to_owned()
+                            parts.push("✓".to_owned());
                         } else if *done_count > 0 {
-                            format!("{done_count}/{module_count}")
-                        } else {
-                            String::new()
-                        };
-                        let right_label = match (*is_current_week, status_label.is_empty()) {
-                            (true, true) => "this week".to_owned(),
-                            (true, false) => format!("this week  {status_label}"),
-                            (false, _) => status_label,
-                        };
-                        let right_style = if *done || *is_current_week {
+                            parts.push(format!("{done_count}/{module_count}"));
+                        }
+                        let right_label = parts.join(" · ");
+                        let right_style = if *done || *is_current_week || score.is_some() {
                             Style::new().fg(chrome.accent)
                         } else {
                             Style::new().fg(chrome.muted)
@@ -3864,7 +3948,7 @@ impl App {
         } else if matches!(self.view, ContentView::Detail { .. }) {
             "↑↓ Move   Enter Open   g Links   o External   d Download   D All   x Done   Esc/← Back"
         } else if self.focus == Focus::Content {
-            "↑↓ Move   Enter Open   g Links   a Local   p/P PDF   d Download   x Done   Space Fold"
+            "↑↓ Move   Enter Open   g Links   m Marks   a Local   p/P PDF   d Download   x Done"
         } else {
             "↑↓ Move   →/Enter Course   r Refresh   H Hidden   / Filter   t Settings   q Quit"
         };
@@ -4843,6 +4927,17 @@ fn render_add_local_modal(frame: &mut Frame, area: Rect, modal: &AddLocalModal, 
         LocalModalMode::AttachPdf { entry_name, .. } => {
             format!(" Link companion PDF — {entry_name} ")
         }
+        LocalModalMode::SetMarks { section_name, .. } => {
+            format!(" Set marks — {section_name} ")
+        }
+    };
+    let field_label = match &modal.mode {
+        LocalModalMode::SetMarks { .. } => "Marks: ",
+        _ => "Path: ",
+    };
+    let help_text = match &modal.mode {
+        LocalModalMode::SetMarks { .. } => "Enter Save   Ctrl+U Clear   Esc Cancel",
+        _ => "Tab Complete   Enter Attach   Ctrl+U Clear   Esc Cancel",
     };
     let block = Block::bordered()
         .title(title)
@@ -4859,7 +4954,7 @@ fn render_add_local_modal(frame: &mut Frame, area: Rect, modal: &AddLocalModal, 
     .areas(inner);
 
     let line = Line::from(vec![
-        Span::styled("Path: ", Style::new().fg(chrome.accent)),
+        Span::styled(field_label, Style::new().fg(chrome.accent)),
         Span::styled(format!("{}_", modal.input), Style::new().fg(chrome.text)),
     ]);
     frame.render_widget(Paragraph::new(line).style(chrome.panel()), input_rect);
@@ -4872,8 +4967,7 @@ fn render_add_local_modal(frame: &mut Frame, area: Rect, modal: &AddLocalModal, 
     );
 
     frame.render_widget(
-        Paragraph::new("Tab Complete   Enter Attach   Ctrl+U Clear   Esc Cancel")
-            .style(Style::new().fg(chrome.muted).bg(chrome.panel)),
+        Paragraph::new(help_text).style(Style::new().fg(chrome.muted).bg(chrome.panel)),
         help_rect,
     );
 }

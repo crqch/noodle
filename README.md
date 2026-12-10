@@ -98,6 +98,7 @@ noodle
 | `i` (on section header) | Open section description reader |
 | `g` | Open hyperlink(s) in current description, page, post, or assignment (`1`–`9` picker if multiple) |
 | `x` | Mark / unmark entry or entire week as done (saved locally) |
+| `m` | Set weekly marks (`earned/max`, e.g. `8/10`) and auto-calculate running course total |
 | `d` / `D` | Download selected file, folder, or entire week (`D` downloads all files in a folder/assignment) |
 | `o` | Open file or activity URL externally via `xdg-open` |
 | `a` | Attach a local file (e.g. `.typ` / `.tex`) to the current week (`Tab` autocompletes paths) |

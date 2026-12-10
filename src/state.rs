@@ -18,6 +18,39 @@ pub struct LocalEntry {
     pub pdf_path: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Score {
+    pub earned: f64,
+    pub max: f64,
+}
+
+impl Score {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let (left, right) = trimmed.split_once('/')?;
+        let earned: f64 = left.trim().replace(',', ".").parse().ok()?;
+        let max: f64 = right.trim().replace(',', ".").parse().ok()?;
+        if !earned.is_finite() || !max.is_finite() || earned < 0.0 || max <= 0.0 {
+            return None;
+        }
+        Some(Self { earned, max })
+    }
+
+    pub fn format_short(self) -> String {
+        format!("{}/{}", format_num(self.earned), format_num(self.max))
+    }
+}
+
+pub fn format_num(value: f64) -> String {
+    let rounded = (value * 100.0).round() / 100.0;
+    if (rounded.fract()).abs() < 1e-6 {
+        format!("{}", rounded as i64)
+    } else {
+        let s = format!("{rounded:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LocalState {
@@ -25,6 +58,8 @@ pub struct LocalState {
     pub done_modules: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub local_files: BTreeMap<u64, Vec<LocalEntry>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub section_scores: BTreeMap<u64, Score>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_local_dir: Option<String>,
 }
@@ -187,6 +222,35 @@ impl LocalState {
         removed
     }
 
+    pub fn section_score(&self, section_id: u64) -> Option<Score> {
+        self.section_scores.get(&section_id).copied()
+    }
+
+    pub fn set_section_score(&mut self, section_id: u64, score: Option<Score>) {
+        match score {
+            Some(s) => {
+                self.section_scores.insert(section_id, s);
+            }
+            None => {
+                self.section_scores.remove(&section_id);
+            }
+        }
+    }
+
+    pub fn total_score(&self, section_ids: &[u64]) -> Option<Score> {
+        let mut earned = 0.0;
+        let mut max = 0.0;
+        let mut count = 0usize;
+        for id in section_ids {
+            if let Some(score) = self.section_scores.get(id) {
+                earned += score.earned;
+                max += score.max;
+                count += 1;
+            }
+        }
+        (count > 0 && max > 0.0).then_some(Score { earned, max })
+    }
+
     fn next_local_id(&self) -> u64 {
         // High-bit namespace so local entry IDs never collide with Moodle module IDs.
         const LOCAL_ID_BASE: u64 = 1_u64 << 62;
@@ -306,5 +370,21 @@ mod tests {
 
         assert!(state.set_local_pdf(7, entry.id, None));
         assert_eq!(state.local_entries(7)[0].pdf_path, None);
+    }
+
+    #[test]
+    fn parses_formats_and_totals_section_scores() {
+        let s1 = Score::parse("8/10").unwrap();
+        let s2 = Score::parse("7,5 / 10").unwrap();
+        assert_eq!(s1.format_short(), "8/10");
+        assert_eq!(s2.format_short(), "7.5/10");
+        assert!(Score::parse("8/0").is_none());
+        assert!(Score::parse("invalid").is_none());
+
+        let mut state = LocalState::default();
+        state.set_section_score(1, Some(s1));
+        state.set_section_score(2, Some(s2));
+        let total = state.total_score(&[1, 2, 3]).unwrap();
+        assert_eq!(total.format_short(), "15.5/20");
     }
 }
