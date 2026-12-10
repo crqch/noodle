@@ -1231,6 +1231,9 @@ impl App {
             .collect();
 
         if current_ids.is_empty() {
+            for section in sections {
+                self.collapsed_sections.insert(section.id);
+            }
             return;
         }
 
