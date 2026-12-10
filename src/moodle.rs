@@ -1,5 +1,8 @@
 use std::{
-    fmt,
+    collections::BTreeMap,
+    fmt, fs,
+    io::Write,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -7,6 +10,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
@@ -152,6 +156,79 @@ impl MoodleClient {
             .await?;
         Ok(parse_sections(raw))
     }
+
+    pub fn authenticated_url(&self, raw_url: &str) -> Result<String, MoodleError> {
+        let mut parsed =
+            Url::parse(raw_url).map_err(|err| MoodleError::InvalidUrl(err.to_string()))?;
+        let has_token = parsed.query_pairs().any(|(k, _)| k == "token");
+        if !has_token {
+            parsed.query_pairs_mut().append_pair("token", &self.wstoken);
+        }
+        Ok(parsed.into())
+    }
+
+    pub async fn download_file(&self, fileurl: &str, dest: &Path) -> Result<PathBuf, MoodleError> {
+        let url = self.authenticated_url(fileurl)?;
+        let response = self.http.get(&url).send().await?.error_for_status()?;
+
+        let parent = dest.parent().ok_or_else(|| {
+            MoodleError::Decode(format!("invalid download destination: {}", dest.display()))
+        })?;
+        fs::create_dir_all(parent).map_err(|err| MoodleError::Decode(err.to_string()))?;
+
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|err| MoodleError::Decode(err.to_string()))?;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            tmp.write_all(&bytes)
+                .map_err(|err| MoodleError::Decode(err.to_string()))?;
+        }
+        tmp.as_file()
+            .sync_all()
+            .map_err(|err| MoodleError::Decode(err.to_string()))?;
+        tmp.persist(dest)
+            .map_err(|err| MoodleError::Decode(err.error.to_string()))?;
+        Ok(dest.to_path_buf())
+    }
+
+    pub async fn fetch_authenticated_text(&self, fileurl: &str) -> Result<String, MoodleError> {
+        let url = self.authenticated_url(fileurl)?;
+        let response = self.http.get(&url).send().await?.error_for_status()?;
+        response
+            .text()
+            .await
+            .map_err(|err| MoodleError::Decode(err.to_string()))
+    }
+
+    pub async fn get_course_pages(
+        &self,
+        course_id: u64,
+    ) -> Result<BTreeMap<u64, String>, MoodleError> {
+        let cid = course_id.to_string();
+        let raw: PagesResponse = self
+            .call("mod_page_get_pages_by_courses", &[("courseids[0]", &cid)])
+            .await?;
+        let mut pages = BTreeMap::new();
+        for page in raw.pages {
+            let rendered = strip_html(&page.content);
+            pages.insert(page.coursemodule, rendered);
+        }
+        Ok(pages)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PagesResponse {
+    #[serde(default)]
+    pages: Vec<RawPage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPage {
+    coursemodule: u64,
+    #[serde(default)]
+    content: String,
 }
 
 #[derive(Debug, Deserialize)]

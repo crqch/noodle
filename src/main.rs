@@ -2,10 +2,12 @@ mod appearance;
 mod cache;
 mod config;
 mod dates;
+mod downloads;
 mod fake;
 mod model;
 mod moodle;
 mod paths;
+mod preview;
 mod session;
 mod settings;
 mod state;
@@ -30,6 +32,7 @@ USAGE:
     noodle status [--verify]            Show current session and config status
     noodle logout                       Remove saved Moodle session
     noodle config download-dir [PATH]   Show or set the download directory
+    noodle preview <IMAGE>              Preview a local image in the terminal
     noodle --help | --version
 
 AUTH OPTIONS:
@@ -76,6 +79,12 @@ async fn run() -> Result<(), String> {
         "status" => run_status(&args[1..]).await,
         "logout" => run_logout(&args[1..]),
         "config" => run_config(&args[1..]),
+        "preview" => {
+            let Some(path) = args.get(1) else {
+                return Err("usage: noodle preview <IMAGE>".into());
+            };
+            preview::run_cli_preview(std::path::Path::new(path))
+        }
         other => Err(format!(
             "unknown command '{other}' (run `noodle --help` for usage)"
         )),
