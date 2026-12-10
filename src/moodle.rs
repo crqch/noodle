@@ -787,6 +787,8 @@ pub fn strip_html(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;
     let mut tag_buf = String::new();
+    let mut active_href: Option<String> = None;
+    let mut active_link_text = String::new();
 
     for ch in html.chars() {
         match ch {
@@ -802,6 +804,27 @@ pub fn strip_html(html: &str) -> String {
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 match tag.as_str() {
+                    "a" => {
+                        if let Some(href) = extract_href(&tag_buf) {
+                            active_href = Some(href);
+                            active_link_text.clear();
+                        }
+                    }
+                    "/a" => {
+                        if let Some(href) = active_href.take() {
+                            let label = decode_html_entities(active_link_text.trim());
+                            if label.is_empty() {
+                                out.push_str(&href);
+                            } else if label.contains(&href)
+                                || href.trim_end_matches('/') == label.trim_end_matches('/')
+                            {
+                                // Label already shows the URL.
+                            } else {
+                                out.push_str(&format!(" ({href})"));
+                            }
+                            active_link_text.clear();
+                        }
+                    }
                     "br" | "br/" | "/p" | "/div" | "/li" | "/h1" | "/h2" | "/h3" | "/h4"
                     | "/tr" => {
                         if !out.ends_with('\n') {
@@ -818,7 +841,12 @@ pub fn strip_html(html: &str) -> String {
                 }
             }
             _ if in_tag => tag_buf.push(ch),
-            _ => out.push(ch),
+            _ => {
+                out.push(ch);
+                if active_href.is_some() {
+                    active_link_text.push(ch);
+                }
+            }
         }
     }
 
@@ -841,6 +869,51 @@ pub fn strip_html(html: &str) -> String {
         cleaned_lines.pop();
     }
     cleaned_lines.join("\n")
+}
+
+fn extract_href(tag_buf: &str) -> Option<String> {
+    let lower = tag_buf.to_ascii_lowercase();
+    let idx = lower.find("href=")?;
+    let rest = tag_buf[idx + 5..].trim_start();
+    let raw = if let Some(after_quote) = rest.strip_prefix('"') {
+        after_quote.split('"').next()?
+    } else if let Some(after_quote) = rest.strip_prefix('\'') {
+        after_quote.split('\'').next()?
+    } else {
+        rest.split_whitespace().next()?
+    };
+    let decoded = decode_html_entities(raw.trim());
+    if decoded.starts_with("http://") || decoded.starts_with("https://") {
+        Some(decoded)
+    } else {
+        None
+    }
+}
+
+pub fn extract_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for token in text.split_whitespace() {
+        let trimmed = token.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';'
+            )
+        });
+        let candidate = if let Some(idx) = trimmed.find("https://") {
+            &trimmed[idx..]
+        } else if let Some(idx) = trimmed.find("http://") {
+            &trimmed[idx..]
+        } else {
+            continue;
+        };
+        let cleaned = candidate.trim_end_matches(|ch: char| {
+            matches!(ch, '.' | ',' | ';' | ':' | ')' | ']' | '>' | '"' | '\'')
+        });
+        if cleaned.len() > "https://".len() && !urls.iter().any(|u| u == cleaned) {
+            urls.push(cleaned.to_owned());
+        }
+    }
+    urls
 }
 
 fn decode_html_entities(input: &str) -> String {
@@ -1225,6 +1298,23 @@ mod tests {
     fn strip_html_handles_paragraphs_lists_and_entities() {
         let html = "<p>Hello &amp; welcome!</p><ul><li>First</li><li>Second</li></ul>";
         assert_eq!(strip_html(html), "Hello & welcome!\n• First\n• Second");
+    }
+
+    #[test]
+    fn strip_html_preserves_hyperlinks_without_duplicating_raw_urls() {
+        let html = r#"<p>See <a href="https://example.edu/slides?a=1&amp;b=2">Lecture Slides</a> and <a href="https://rust-lang.org">https://rust-lang.org</a>.</p>"#;
+        let text = strip_html(html);
+        assert_eq!(
+            text,
+            "See Lecture Slides (https://example.edu/slides?a=1&b=2) and https://rust-lang.org."
+        );
+        assert_eq!(
+            extract_urls(&text),
+            vec![
+                "https://example.edu/slides?a=1&b=2".to_owned(),
+                "https://rust-lang.org".to_owned(),
+            ]
+        );
     }
 
     #[test]

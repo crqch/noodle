@@ -124,6 +124,11 @@ struct AddLocalModal {
     hint: String,
 }
 
+struct LinkPickerModal {
+    urls: Vec<String>,
+    selected: ListState,
+}
+
 #[derive(Clone)]
 enum OutlineRow {
     Section {
@@ -245,6 +250,7 @@ pub struct App {
     filter_query: String,
     settings: Option<Settings>,
     add_local_modal: Option<AddLocalModal>,
+    link_picker: Option<LinkPickerModal>,
     pending_editor: Option<PathBuf>,
     status: String,
     courses_area: Rect,
@@ -286,6 +292,7 @@ impl App {
             filter_query: String::new(),
             settings: None,
             add_local_modal: None,
+            link_picker: None,
             pending_editor: None,
             status: "Offline demo mode (--fake)".into(),
             courses_area: Rect::default(),
@@ -357,6 +364,7 @@ impl App {
             filter_query: String::new(),
             settings: None,
             add_local_modal: None,
+            link_picker: None,
             pending_editor: None,
             status,
             courses_area: Rect::default(),
@@ -1431,6 +1439,11 @@ impl App {
             return;
         }
 
+        if self.link_picker.is_some() {
+            self.handle_link_picker_key(key);
+            return;
+        }
+
         if self.add_local_modal.is_some() {
             self.handle_add_local_key(key);
             return;
@@ -1561,6 +1574,66 @@ impl App {
             KeyCode::Esc if !self.filter_query.is_empty() => {
                 self.filter_query.clear();
                 self.clamp_selections();
+            }
+            _ => {}
+        }
+    }
+
+    fn open_links(&mut self, urls: Vec<String>) {
+        match urls.as_slice() {
+            [] => self.status = "No links found here".into(),
+            [single] => match downloads::open_with_xdg(single) {
+                Ok(()) => self.status = format!("Opened {single}"),
+                Err(err) => self.status = format!("xdg-open failed: {err}"),
+            },
+            _ => {
+                let mut selected = ListState::default();
+                selected.select(Some(0));
+                self.link_picker = Some(LinkPickerModal { urls, selected });
+            }
+        }
+    }
+
+    fn handle_link_picker_key(&mut self, key: KeyEvent) {
+        let Some(picker) = &mut self.link_picker else {
+            return;
+        };
+        let count = picker.urls.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('g') => {
+                self.link_picker = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') if count > 0 => {
+                let next = picker.selected.selected().unwrap_or(0).saturating_sub(1);
+                picker.selected.select(Some(next));
+            }
+            KeyCode::Down | KeyCode::Char('j') if count > 0 => {
+                let next = (picker.selected.selected().unwrap_or(0) + 1).min(count - 1);
+                picker.selected.select(Some(next));
+            }
+            KeyCode::Char(ch @ '1'..='9') => {
+                let idx = (ch as usize) - ('1' as usize);
+                if let Some(url) = picker.urls.get(idx).cloned() {
+                    self.link_picker = None;
+                    match downloads::open_with_xdg(&url) {
+                        Ok(()) => self.status = format!("Opened {url}"),
+                        Err(err) => self.status = format!("xdg-open failed: {err}"),
+                    }
+                }
+            }
+            KeyCode::Enter if count > 0 => {
+                if let Some(url) = picker
+                    .selected
+                    .selected()
+                    .and_then(|idx| picker.urls.get(idx))
+                    .cloned()
+                {
+                    self.link_picker = None;
+                    match downloads::open_with_xdg(&url) {
+                        Ok(()) => self.status = format!("Opened {url}"),
+                        Err(err) => self.status = format!("xdg-open failed: {err}"),
+                    }
+                }
             }
             _ => {}
         }
@@ -1710,13 +1783,14 @@ impl App {
         }
 
         if matches!(self.view, ContentView::TextPreview { .. }) {
-            let (section_id, local_entry_id, path, filename) = match &mut self.view {
+            let (section_id, local_entry_id, path, filename, content) = match &mut self.view {
                 ContentView::TextPreview {
                     section_id,
                     local_entry_id,
                     scroll,
                     path,
                     filename,
+                    content,
                     ..
                 } => match key.code {
                     KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
@@ -1756,12 +1830,21 @@ impl App {
                         *scroll = scroll.saturating_add(12);
                         return;
                     }
-                    _ => (*section_id, *local_entry_id, path.clone(), filename.clone()),
+                    _ => (
+                        *section_id,
+                        *local_entry_id,
+                        path.clone(),
+                        filename.clone(),
+                        content.clone(),
+                    ),
                 },
                 _ => return,
             };
 
             match key.code {
+                KeyCode::Char('g') | KeyCode::Enter => {
+                    self.open_links(moodle::extract_urls(&content));
+                }
                 KeyCode::Char('e') if !path.as_os_str().is_empty() => {
                     self.pending_editor = Some(path);
                 }
@@ -1958,6 +2041,22 @@ impl App {
                 _ => return,
             };
 
+            if key.code == KeyCode::Char('g') {
+                let mut combined = String::new();
+                if let ContentView::ForumThread { discussion, .. } = &self.view {
+                    if let Some(posts) = self.discussion_posts.get(&discussion.id) {
+                        for p in posts {
+                            combined.push_str(&p.message);
+                            combined.push('\n');
+                        }
+                    } else {
+                        combined.push_str(&discussion.message);
+                    }
+                }
+                self.open_links(moodle::extract_urls(&combined));
+                return;
+            }
+
             if matches!(
                 key.code,
                 KeyCode::Enter | KeyCode::Char('d') | KeyCode::Char('o')
@@ -2042,6 +2141,15 @@ impl App {
             };
 
             match key.code {
+                KeyCode::Char('g') => {
+                    let text = self
+                        .assignments
+                        .get(&module.id)
+                        .map(|d| d.intro.as_str())
+                        .or(module.description.as_deref())
+                        .unwrap_or_default();
+                    self.open_links(moodle::extract_urls(text));
+                }
                 KeyCode::Char('x') => {
                     self.toggle_module_done(section_id, module.id, &module.name);
                 }
@@ -2159,6 +2267,17 @@ impl App {
             };
 
             match key.code {
+                KeyCode::Char('g') => {
+                    let mut text = String::new();
+                    if let Some(d) = &module.description {
+                        text.push_str(d);
+                        text.push('\n');
+                    }
+                    if let Some(p) = &module.page_content {
+                        text.push_str(p);
+                    }
+                    self.open_links(moodle::extract_urls(&text));
+                }
                 KeyCode::Char('x') => {
                     self.toggle_module_done(section_id, module.id, &module.name);
                 }
@@ -2305,6 +2424,43 @@ impl App {
                 }) = self.selected_row.selected().and_then(|idx| rows.get(idx))
                 {
                     self.open_or_link_companion_pdf(*section_id, entry.id, true);
+                }
+            }
+            KeyCode::Char('g') if count > 0 => {
+                if let Some(row) = self.selected_row.selected().and_then(|idx| rows.get(idx)) {
+                    let urls = match row {
+                        OutlineRow::Section { summary, .. } => moodle::extract_urls(summary),
+                        OutlineRow::SummaryLine {
+                            line, full_summary, ..
+                        } => {
+                            let line_urls = moodle::extract_urls(line);
+                            if line_urls.is_empty() {
+                                moodle::extract_urls(full_summary)
+                            } else {
+                                line_urls
+                            }
+                        }
+                        OutlineRow::Module { module, .. } => {
+                            let mut text = String::new();
+                            if let Some(d) = &module.description {
+                                text.push_str(d);
+                                text.push('\n');
+                            }
+                            if let Some(p) = &module.page_content {
+                                text.push_str(p);
+                                text.push('\n');
+                            }
+                            let mut found = moodle::extract_urls(&text);
+                            if found.is_empty()
+                                && let Some(u) = &module.url
+                            {
+                                found.push(u.clone());
+                            }
+                            found
+                        }
+                        OutlineRow::LocalFile { .. } => Vec::new(),
+                    };
+                    self.open_links(urls);
                 }
             }
             KeyCode::Char('v') if count > 0 => {
@@ -2681,7 +2837,7 @@ impl App {
         let pos = Position::new(event.column, event.row);
         self.pointer = Some(pos);
 
-        if self.add_local_modal.is_some() {
+        if self.link_picker.is_some() || self.add_local_modal.is_some() {
             return;
         }
 
@@ -2786,6 +2942,9 @@ impl App {
         }
         if let Some(modal) = &self.add_local_modal {
             render_add_local_modal(frame, full, modal, chrome);
+        }
+        if let Some(picker) = &mut self.link_picker {
+            render_link_picker_modal(frame, full, picker, chrome);
         }
     }
 
@@ -2973,8 +3132,12 @@ impl App {
                         .style(chrome.canvas_style()),
                     header_area,
                 );
+                let styled_lines: Vec<Line> = content
+                    .lines()
+                    .map(|l| styled_text_line(l, Style::new().fg(chrome.text), chrome))
+                    .collect();
                 frame.render_widget(
-                    Paragraph::new(content.as_str())
+                    Paragraph::new(styled_lines)
                         .style(chrome.canvas_style())
                         .wrap(Wrap { trim: false })
                         .scroll((*scroll, 0)),
@@ -3196,12 +3359,14 @@ impl App {
                         ListItem::new(line).style(style)
                     }
                     OutlineRow::SummaryLine { line, .. } => {
-                        let rendered = Line::from(vec![
+                        let mut spans = vec![
                             Span::raw("    "),
                             Span::styled("│ ", Style::new().fg(chrome.border)),
-                            Span::styled(line.clone(), Style::new().fg(chrome.muted)),
-                        ]);
-                        ListItem::new(rendered).style(style)
+                        ];
+                        spans.extend(
+                            styled_text_line(line, Style::new().fg(chrome.muted), chrome).spans,
+                        );
+                        ListItem::new(Line::from(spans)).style(style)
                     }
                     OutlineRow::Module { module, done, .. } => {
                         let meta = module_summary_suffix(module);
@@ -3293,22 +3458,24 @@ impl App {
             "↑↓ Select   ←→ Change   Enter Edit   Esc Close"
         } else if self.filter_active {
             "Type to filter   Enter Apply   Esc Clear"
+        } else if self.link_picker.is_some() {
+            "↑↓/1-9 Select link   Enter Open   Esc Close"
         } else if self.add_local_modal.is_some() {
             "Tab Complete   Enter Attach   Ctrl+U Clear   Esc Cancel"
         } else if matches!(self.view, ContentView::ImagePreview { .. }) {
             "o Open externally   Esc/← Back   q Quit"
         } else if matches!(self.view, ContentView::TextPreview { .. }) {
-            "↑↓ Scroll   e Edit   p Open/Link PDF   P Set PDF   o External   Esc/← Back   q Quit"
+            "↑↓ Scroll   g/Enter Links   e Edit   p/P PDF   o External   Esc/← Back   q Quit"
         } else if matches!(self.view, ContentView::ForumDiscussions { .. }) {
             "↑↓ Select   Enter Open thread   o Browser   r Refresh   Esc/← Back   q Quit"
         } else if matches!(self.view, ContentView::ForumThread { .. }) {
-            "↑↓ Scroll   [/] Attachment   Enter/d File   Esc/← Threads   q Quit"
+            "↑↓ Scroll   g Links   [/] Attachment   Enter/d File   Esc/← Threads   q Quit"
         } else if matches!(self.view, ContentView::AssignmentView { .. }) {
-            "↑↓ Move   Enter Open   d Download   D All   o Browser/External   x Done   Esc/← Back   q Quit"
+            "↑↓ Move   Enter Open   g Links   d Download   D All   x Done   Esc/← Back   q Quit"
         } else if matches!(self.view, ContentView::Detail { .. }) {
-            "↑↓ Move   Enter Open   o External   d Download   D All   x Done   Esc/← Back   q Quit"
+            "↑↓ Move   Enter Open   g Links   o External   d Download   D All   x Done   Esc/← Back"
         } else if self.focus == Focus::Content {
-            "↑↓ Move   Enter Open   a Add local   p/P PDF   e Edit   d Download   x Done   Space Fold   q Quit"
+            "↑↓ Move   Enter Open   g Links   a Local   p/P PDF   d Download   x Done   Space Fold"
         } else {
             "↑↓ Move   →/Enter Course   r Refresh   H Hidden   / Filter   t Settings   q Quit"
         };
@@ -3496,10 +3663,7 @@ fn render_forum_thread(
 
     if posts.is_empty() {
         for line in discussion.message.lines() {
-            lines.push(Line::from(Span::styled(
-                line.to_owned(),
-                Style::new().fg(chrome.text),
-            )));
+            lines.push(styled_text_line(line, Style::new().fg(chrome.text), chrome));
         }
     } else {
         for (idx, post) in posts.iter().enumerate() {
@@ -3522,10 +3686,7 @@ fn render_forum_thread(
             ));
             lines.push(Line::raw(""));
             for line in post.message.lines() {
-                lines.push(Line::from(Span::styled(
-                    line.to_owned(),
-                    Style::new().fg(chrome.text),
-                )));
+                lines.push(styled_text_line(line, Style::new().fg(chrome.text), chrome));
             }
             if !post.attachments.is_empty() {
                 lines.push(Line::raw(""));
@@ -3687,10 +3848,7 @@ fn render_assignment_view(
 
         if !d.intro.trim().is_empty() {
             for line in d.intro.lines() {
-                lines.push(Line::from(Span::styled(
-                    line.to_owned(),
-                    Style::new().fg(chrome.text),
-                )));
+                lines.push(styled_text_line(line, Style::new().fg(chrome.text), chrome));
             }
             lines.push(Line::raw(""));
         }
@@ -3860,10 +4018,7 @@ fn render_module_detail(
         && !desc.trim().is_empty()
     {
         for line in desc.lines() {
-            lines.push(Line::from(Span::styled(
-                line.to_owned(),
-                Style::new().fg(chrome.text),
-            )));
+            lines.push(styled_text_line(line, Style::new().fg(chrome.text), chrome));
         }
         lines.push(Line::raw(""));
     }
@@ -3876,10 +4031,7 @@ fn render_module_detail(
         lines.push(Line::raw(""));
     } else if let Some(content) = &module.page_content {
         for line in content.lines() {
-            lines.push(Line::from(Span::styled(
-                line.to_owned(),
-                Style::new().fg(chrome.text),
-            )));
+            lines.push(styled_text_line(line, Style::new().fg(chrome.text), chrome));
         }
         lines.push(Line::raw(""));
     }
@@ -4058,6 +4210,98 @@ impl Drop for TerminalGuard {
         );
         let _ = self.terminal.show_cursor();
     }
+}
+
+fn styled_text_line(text: &str, base_style: Style, chrome: Chrome) -> Line<'static> {
+    let url_style = Style::new()
+        .fg(chrome.accent)
+        .add_modifier(Modifier::UNDERLINED);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut rest = text;
+
+    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+        if pos > 0 {
+            spans.push(Span::styled(rest[..pos].to_owned(), base_style));
+        }
+        let after = &rest[pos..];
+        let end = after
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '"' | '\''))
+            .unwrap_or(after.len());
+        let url_part = after[..end].trim_end_matches(['.', ',', ';', ':']);
+        let url_len = url_part.len();
+        spans.push(Span::styled(url_part.to_owned(), url_style));
+        rest = &after[url_len..];
+    }
+
+    if !rest.is_empty() || spans.is_empty() {
+        spans.push(Span::styled(rest.to_owned(), base_style));
+    }
+    Line::from(spans)
+}
+
+fn render_link_picker_modal(
+    frame: &mut Frame,
+    area: Rect,
+    picker: &mut LinkPickerModal,
+    chrome: Chrome,
+) {
+    let w = 78.min(area.width.saturating_sub(2)).max(28.min(area.width));
+    let h = ((picker.urls.len() as u16) + 4)
+        .min(16)
+        .min(area.height.saturating_sub(2))
+        .max(6.min(area.height));
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, popup);
+
+    let title = format!(" Open link ({}) ", picker.urls.len());
+    let block = Block::bordered()
+        .title(title)
+        .style(chrome.panel())
+        .border_style(Style::new().fg(chrome.accent));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let [list_rect, help_rect] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+    let items: Vec<ListItem<'static>> = picker
+        .urls
+        .iter()
+        .enumerate()
+        .map(|(idx, url)| {
+            let num = if idx < 9 {
+                format!("{} ", idx + 1)
+            } else {
+                "  ".to_owned()
+            };
+            let line = Line::from(vec![
+                Span::styled(num, Style::new().fg(chrome.muted)),
+                Span::styled(
+                    url.clone(),
+                    Style::new()
+                        .fg(chrome.accent)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
+            ]);
+            ListItem::new(line).style(chrome.panel())
+        })
+        .collect();
+
+    let list = List::new(items)
+        .style(chrome.panel())
+        .highlight_style(chrome.selection().add_modifier(Modifier::BOLD));
+    frame.render_stateful_widget(list, list_rect, &mut picker.selected);
+
+    frame.render_widget(
+        Paragraph::new("↑↓ / 1-9 Select   Enter Open in browser   Esc Close")
+            .style(Style::new().fg(chrome.muted).bg(chrome.panel)),
+        help_rect,
+    );
 }
 
 fn render_add_local_modal(frame: &mut Frame, area: Rect, modal: &AddLocalModal, chrome: Chrome) {
