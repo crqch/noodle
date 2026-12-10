@@ -813,14 +813,17 @@ pub fn strip_html(html: &str) -> String {
                     "/a" => {
                         if let Some(href) = active_href.take() {
                             let label = decode_html_entities(active_link_text.trim());
-                            if label.is_empty() {
-                                out.push_str(&href);
-                            } else if label.contains(&href)
-                                || href.trim_end_matches('/') == label.trim_end_matches('/')
+                            if !active_link_text.is_empty() && out.ends_with(&active_link_text) {
+                                let new_len = out.len() - active_link_text.len();
+                                out.truncate(new_len);
+                            }
+                            if label.is_empty()
+                                || label.trim_end_matches('/') == href.trim_end_matches('/')
                             {
-                                // Label already shows the URL.
+                                out.push_str(&href);
                             } else {
-                                out.push_str(&format!(" ({href})"));
+                                let safe_label = label.replace(['[', ']'], "");
+                                out.push_str(&format!("[{safe_label}]({href})"));
                             }
                             active_link_text.clear();
                         }
@@ -890,15 +893,51 @@ fn extract_href(tag_buf: &str) -> Option<String> {
     }
 }
 
-pub fn extract_urls(text: &str) -> Vec<String> {
-    let mut urls = Vec::new();
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextLink {
+    pub label: String,
+    pub url: String,
+}
+
+pub fn extract_links(text: &str) -> Vec<TextLink> {
+    let mut links: Vec<TextLink> = Vec::new();
+    let mut rest = text;
+
+    while !rest.is_empty() {
+        if let Some(open_bracket) = rest.find('[')
+            && let Some(close_bracket_rel) = rest[open_bracket + 1..].find("](")
+        {
+            let close_bracket = open_bracket + 1 + close_bracket_rel;
+            let after_paren = &rest[close_bracket + 2..];
+            if (after_paren.starts_with("https://") || after_paren.starts_with("http://"))
+                && let Some(close_paren) = after_paren.find(')')
+            {
+                collect_bare_links(&rest[..open_bracket], &mut links);
+                let label = rest[open_bracket + 1..close_bracket].trim().to_owned();
+                let url = after_paren[..close_paren].trim().to_owned();
+                if !url.is_empty() && !links.iter().any(|l| l.url == url) {
+                    links.push(TextLink {
+                        label: if label.is_empty() { url.clone() } else { label },
+                        url,
+                    });
+                }
+                rest = &after_paren[close_paren + 1..];
+                continue;
+            }
+            collect_bare_links(&rest[..=open_bracket], &mut links);
+            rest = &rest[open_bracket + 1..];
+            continue;
+        }
+        collect_bare_links(rest, &mut links);
+        break;
+    }
+
+    links
+}
+
+fn collect_bare_links(text: &str, links: &mut Vec<TextLink>) {
     for token in text.split_whitespace() {
-        let trimmed = token.trim_matches(|ch: char| {
-            matches!(
-                ch,
-                '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';'
-            )
-        });
+        let trimmed = token.trim_matches(['(', ')', '[', ']', '<', '>', '"', '\'', ',', ';']);
         let candidate = if let Some(idx) = trimmed.find("https://") {
             &trimmed[idx..]
         } else if let Some(idx) = trimmed.find("http://") {
@@ -906,14 +945,14 @@ pub fn extract_urls(text: &str) -> Vec<String> {
         } else {
             continue;
         };
-        let cleaned = candidate.trim_end_matches(|ch: char| {
-            matches!(ch, '.' | ',' | ';' | ':' | ')' | ']' | '>' | '"' | '\'')
-        });
-        if cleaned.len() > "https://".len() && !urls.iter().any(|u| u == cleaned) {
-            urls.push(cleaned.to_owned());
+        let cleaned = candidate.trim_end_matches(['.', ',', ';', ':', ')', ']', '>', '"', '\'']);
+        if cleaned.len() > "https://".len() && !links.iter().any(|l| l.url == cleaned) {
+            links.push(TextLink {
+                label: cleaned.to_owned(),
+                url: cleaned.to_owned(),
+            });
         }
     }
-    urls
 }
 
 fn decode_html_entities(input: &str) -> String {
@@ -1306,13 +1345,19 @@ mod tests {
         let text = strip_html(html);
         assert_eq!(
             text,
-            "See Lecture Slides (https://example.edu/slides?a=1&b=2) and https://rust-lang.org."
+            "See [Lecture Slides](https://example.edu/slides?a=1&b=2) and https://rust-lang.org."
         );
         assert_eq!(
-            extract_urls(&text),
+            extract_links(&text),
             vec![
-                "https://example.edu/slides?a=1&b=2".to_owned(),
-                "https://rust-lang.org".to_owned(),
+                TextLink {
+                    label: "Lecture Slides".into(),
+                    url: "https://example.edu/slides?a=1&b=2".into(),
+                },
+                TextLink {
+                    label: "https://rust-lang.org".into(),
+                    url: "https://rust-lang.org".into(),
+                },
             ]
         );
     }

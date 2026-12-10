@@ -37,7 +37,7 @@ use crate::{
         AssignmentDetails, Course, ForumDiscussion, ForumPost, Module, ModuleFile, ModuleKind,
         Section, format_bytes,
     },
-    moodle::{self, MoodleClient},
+    moodle::{self, MoodleClient, TextLink},
     paths, preview,
     session::Session,
     settings::{Settings, SettingsAction},
@@ -125,7 +125,7 @@ struct AddLocalModal {
 }
 
 struct LinkPickerModal {
-    urls: Vec<String>,
+    links: Vec<TextLink>,
     selected: ListState,
 }
 
@@ -1579,17 +1579,17 @@ impl App {
         }
     }
 
-    fn open_links(&mut self, urls: Vec<String>) {
-        match urls.as_slice() {
+    fn open_links(&mut self, links: Vec<TextLink>) {
+        match links.as_slice() {
             [] => self.status = "No links found here".into(),
-            [single] => match downloads::open_with_xdg(single) {
-                Ok(()) => self.status = format!("Opened {single}"),
+            [single] => match downloads::open_with_xdg(&single.url) {
+                Ok(()) => self.status = format!("Opened {}", single.label),
                 Err(err) => self.status = format!("xdg-open failed: {err}"),
             },
             _ => {
                 let mut selected = ListState::default();
                 selected.select(Some(0));
-                self.link_picker = Some(LinkPickerModal { urls, selected });
+                self.link_picker = Some(LinkPickerModal { links, selected });
             }
         }
     }
@@ -1598,7 +1598,7 @@ impl App {
         let Some(picker) = &mut self.link_picker else {
             return;
         };
-        let count = picker.urls.len();
+        let count = picker.links.len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('g') => {
                 self.link_picker = None;
@@ -1613,24 +1613,24 @@ impl App {
             }
             KeyCode::Char(ch @ '1'..='9') => {
                 let idx = (ch as usize) - ('1' as usize);
-                if let Some(url) = picker.urls.get(idx).cloned() {
+                if let Some(link) = picker.links.get(idx).cloned() {
                     self.link_picker = None;
-                    match downloads::open_with_xdg(&url) {
-                        Ok(()) => self.status = format!("Opened {url}"),
+                    match downloads::open_with_xdg(&link.url) {
+                        Ok(()) => self.status = format!("Opened {}", link.label),
                         Err(err) => self.status = format!("xdg-open failed: {err}"),
                     }
                 }
             }
             KeyCode::Enter if count > 0 => {
-                if let Some(url) = picker
+                if let Some(link) = picker
                     .selected
                     .selected()
-                    .and_then(|idx| picker.urls.get(idx))
+                    .and_then(|idx| picker.links.get(idx))
                     .cloned()
                 {
                     self.link_picker = None;
-                    match downloads::open_with_xdg(&url) {
-                        Ok(()) => self.status = format!("Opened {url}"),
+                    match downloads::open_with_xdg(&link.url) {
+                        Ok(()) => self.status = format!("Opened {}", link.label),
                         Err(err) => self.status = format!("xdg-open failed: {err}"),
                     }
                 }
@@ -1843,7 +1843,7 @@ impl App {
 
             match key.code {
                 KeyCode::Char('g') | KeyCode::Enter => {
-                    self.open_links(moodle::extract_urls(&content));
+                    self.open_links(moodle::extract_links(&content));
                 }
                 KeyCode::Char('e') if !path.as_os_str().is_empty() => {
                     self.pending_editor = Some(path);
@@ -2053,7 +2053,7 @@ impl App {
                         combined.push_str(&discussion.message);
                     }
                 }
-                self.open_links(moodle::extract_urls(&combined));
+                self.open_links(moodle::extract_links(&combined));
                 return;
             }
 
@@ -2148,7 +2148,7 @@ impl App {
                         .map(|d| d.intro.as_str())
                         .or(module.description.as_deref())
                         .unwrap_or_default();
-                    self.open_links(moodle::extract_urls(text));
+                    self.open_links(moodle::extract_links(text));
                 }
                 KeyCode::Char('x') => {
                     self.toggle_module_done(section_id, module.id, &module.name);
@@ -2276,7 +2276,7 @@ impl App {
                     if let Some(p) = &module.page_content {
                         text.push_str(p);
                     }
-                    self.open_links(moodle::extract_urls(&text));
+                    self.open_links(moodle::extract_links(&text));
                 }
                 KeyCode::Char('x') => {
                     self.toggle_module_done(section_id, module.id, &module.name);
@@ -2428,16 +2428,16 @@ impl App {
             }
             KeyCode::Char('g') if count > 0 => {
                 if let Some(row) = self.selected_row.selected().and_then(|idx| rows.get(idx)) {
-                    let urls = match row {
-                        OutlineRow::Section { summary, .. } => moodle::extract_urls(summary),
+                    let links = match row {
+                        OutlineRow::Section { summary, .. } => moodle::extract_links(summary),
                         OutlineRow::SummaryLine {
                             line, full_summary, ..
                         } => {
-                            let line_urls = moodle::extract_urls(line);
-                            if line_urls.is_empty() {
-                                moodle::extract_urls(full_summary)
+                            let line_links = moodle::extract_links(line);
+                            if line_links.is_empty() {
+                                moodle::extract_links(full_summary)
                             } else {
-                                line_urls
+                                line_links
                             }
                         }
                         OutlineRow::Module { module, .. } => {
@@ -2450,17 +2450,20 @@ impl App {
                                 text.push_str(p);
                                 text.push('\n');
                             }
-                            let mut found = moodle::extract_urls(&text);
+                            let mut found = moodle::extract_links(&text);
                             if found.is_empty()
                                 && let Some(u) = &module.url
                             {
-                                found.push(u.clone());
+                                found.push(TextLink {
+                                    label: module.name.clone(),
+                                    url: u.clone(),
+                                });
                             }
                             found
                         }
                         OutlineRow::LocalFile { .. } => Vec::new(),
                     };
-                    self.open_links(urls);
+                    self.open_links(links);
                 }
             }
             KeyCode::Char('v') if count > 0 => {
@@ -4213,30 +4216,69 @@ impl Drop for TerminalGuard {
 }
 
 fn styled_text_line(text: &str, base_style: Style, chrome: Chrome) -> Line<'static> {
-    let url_style = Style::new()
+    let link_style = Style::new()
         .fg(chrome.accent)
         .add_modifier(Modifier::UNDERLINED);
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut rest = text;
 
-    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
-        if pos > 0 {
-            spans.push(Span::styled(rest[..pos].to_owned(), base_style));
+    while !rest.is_empty() {
+        // Render `[label](https://...)` as only the underlined, highlighted `label`!
+        if let Some(open_bracket) = rest.find('[')
+            && let Some(close_bracket_rel) = rest[open_bracket + 1..].find("](")
+        {
+            let close_bracket = open_bracket + 1 + close_bracket_rel;
+            let after_paren = &rest[close_bracket + 2..];
+            if (after_paren.starts_with("https://") || after_paren.starts_with("http://"))
+                && let Some(close_paren) = after_paren.find(')')
+            {
+                push_bare_url_spans(&rest[..open_bracket], base_style, link_style, &mut spans);
+                let label = rest[open_bracket + 1..close_bracket].trim();
+                let display = if label.is_empty() {
+                    after_paren[..close_paren].trim()
+                } else {
+                    label
+                };
+                spans.push(Span::styled(display.to_owned(), link_style));
+                rest = &after_paren[close_paren + 1..];
+                continue;
+            }
+            push_bare_url_spans(&rest[..=open_bracket], base_style, link_style, &mut spans);
+            rest = &rest[open_bracket + 1..];
+            continue;
         }
-        let after = &rest[pos..];
+        push_bare_url_spans(rest, base_style, link_style, &mut spans);
+        break;
+    }
+
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), base_style));
+    }
+    Line::from(spans)
+}
+
+fn push_bare_url_spans(
+    mut text: &str,
+    base_style: Style,
+    url_style: Style,
+    spans: &mut Vec<Span<'static>>,
+) {
+    while let Some(pos) = text.find("https://").or_else(|| text.find("http://")) {
+        if pos > 0 {
+            spans.push(Span::styled(text[..pos].to_owned(), base_style));
+        }
+        let after = &text[pos..];
         let end = after
             .find(|ch: char| ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '"' | '\''))
             .unwrap_or(after.len());
         let url_part = after[..end].trim_end_matches(['.', ',', ';', ':']);
         let url_len = url_part.len();
         spans.push(Span::styled(url_part.to_owned(), url_style));
-        rest = &after[url_len..];
+        text = &after[url_len..];
     }
-
-    if !rest.is_empty() || spans.is_empty() {
-        spans.push(Span::styled(rest.to_owned(), base_style));
+    if !text.is_empty() {
+        spans.push(Span::styled(text.to_owned(), base_style));
     }
-    Line::from(spans)
 }
 
 fn render_link_picker_modal(
@@ -4246,7 +4288,7 @@ fn render_link_picker_modal(
     chrome: Chrome,
 ) {
     let w = 78.min(area.width.saturating_sub(2)).max(28.min(area.width));
-    let h = ((picker.urls.len() as u16) + 4)
+    let h = ((picker.links.len() as u16) + 4)
         .min(16)
         .min(area.height.saturating_sub(2))
         .max(6.min(area.height));
@@ -4258,7 +4300,7 @@ fn render_link_picker_modal(
     );
     frame.render_widget(Clear, popup);
 
-    let title = format!(" Open link ({}) ", picker.urls.len());
+    let title = format!(" Open link ({}) ", picker.links.len());
     let block = Block::bordered()
         .title(title)
         .style(chrome.panel())
@@ -4269,25 +4311,35 @@ fn render_link_picker_modal(
     let [list_rect, help_rect] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
 
+    let row_width = usize::from(list_rect.width).saturating_sub(1);
     let items: Vec<ListItem<'static>> = picker
-        .urls
+        .links
         .iter()
         .enumerate()
-        .map(|(idx, url)| {
+        .map(|(idx, link)| {
             let num = if idx < 9 {
                 format!("{} ", idx + 1)
             } else {
                 "  ".to_owned()
             };
-            let line = Line::from(vec![
-                Span::styled(num, Style::new().fg(chrome.muted)),
-                Span::styled(
-                    url.clone(),
-                    Style::new()
-                        .fg(chrome.accent)
-                        .add_modifier(Modifier::UNDERLINED),
-                ),
-            ]);
+            let right_url = if link.label == link.url {
+                String::new()
+            } else {
+                link.url.clone()
+            };
+            let line = right_aligned_line(
+                vec![
+                    Span::styled(num, Style::new().fg(chrome.muted)),
+                    Span::styled(
+                        link.label.clone(),
+                        Style::new()
+                            .fg(chrome.accent)
+                            .add_modifier(Modifier::UNDERLINED),
+                    ),
+                ],
+                Span::styled(right_url, Style::new().fg(chrome.muted)),
+                row_width,
+            );
             ListItem::new(line).style(chrome.panel())
         })
         .collect();
