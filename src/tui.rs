@@ -30,7 +30,7 @@ use crate::{
     appearance::Chrome,
     cache::DiskCache,
     config::Config,
-    dates::{self, CivilDate},
+    dates::{self, AcademicYear, CivilDate},
     downloads,
     fake::DemoData,
     model::{
@@ -127,6 +127,18 @@ struct AddLocalModal {
 struct LinkPickerModal {
     links: Vec<TextLink>,
     selected: ListState,
+}
+
+#[derive(Clone)]
+enum SidebarRow {
+    YearGroup {
+        key: Option<AcademicYear>,
+        label: String,
+        count: usize,
+        is_current: bool,
+        collapsed: bool,
+    },
+    Course(Course),
 }
 
 #[derive(Clone)]
@@ -236,8 +248,11 @@ pub struct App {
     show_hidden: bool,
     focus: Focus,
     view: ContentView,
+    active_course_id: Option<u64>,
     selected_course: ListState,
     selected_row: ListState,
+    collapsed_years: BTreeSet<Option<AcademicYear>>,
+    initialized_year_folds: bool,
     collapsed_sections: BTreeSet<u64>,
     initialized_fold_courses: BTreeSet<u64>,
     filter_active: bool,
@@ -278,8 +293,11 @@ impl App {
             show_hidden: false,
             focus: Focus::Courses,
             view: ContentView::Outline,
+            active_course_id: None,
             selected_course,
             selected_row,
+            collapsed_years: BTreeSet::new(),
+            initialized_year_folds: false,
             collapsed_sections: BTreeSet::new(),
             initialized_fold_courses: BTreeSet::new(),
             filter_active: false,
@@ -294,6 +312,7 @@ impl App {
             pointer: None,
             should_quit: false,
         };
+        app.init_year_folds();
         app.apply_initial_week_fold();
         app
     }
@@ -350,8 +369,11 @@ impl App {
             show_hidden: false,
             focus: Focus::Courses,
             view: ContentView::Outline,
+            active_course_id: None,
             selected_course,
             selected_row,
+            collapsed_years: BTreeSet::new(),
+            initialized_year_folds: false,
             collapsed_sections: BTreeSet::new(),
             initialized_fold_courses: BTreeSet::new(),
             filter_active: false,
@@ -366,6 +388,7 @@ impl App {
             pointer: None,
             should_quit: false,
         };
+        app.init_year_folds();
         app.clamp_selections();
         app.apply_initial_week_fold();
         Ok(app)
@@ -1151,14 +1174,139 @@ impl App {
         }
     }
 
+    fn init_year_folds(&mut self) {
+        if self.initialized_year_folds || self.courses.is_empty() {
+            return;
+        }
+        self.initialized_year_folds = true;
+
+        let today = CivilDate::today_utc();
+        let current_ay = AcademicYear::from_date(today);
+        let visible = self.visible_courses();
+        let mut keys: Vec<Option<AcademicYear>> = visible
+            .iter()
+            .map(|c| dates::detect_course_year(&c.fullname, &c.shortname, c.startdate, today))
+            .collect();
+        keys.sort_by(|a, b| b.cmp(a));
+        keys.dedup();
+
+        let open_key = if keys.contains(&Some(current_ay)) {
+            Some(current_ay)
+        } else {
+            keys.first().copied().flatten()
+        };
+
+        self.collapsed_years.clear();
+        for key in &keys {
+            if *key != open_key {
+                self.collapsed_years.insert(*key);
+            }
+        }
+
+        let rows = self.sidebar_rows();
+        if let Some((idx, course_id)) = rows.iter().enumerate().find_map(|(i, row)| match row {
+            SidebarRow::Course(c) => Some((i, c.id)),
+            SidebarRow::YearGroup { .. } => None,
+        }) {
+            self.selected_course.select(Some(idx));
+            self.active_course_id = Some(course_id);
+        } else if !rows.is_empty() {
+            self.selected_course.select(Some(0));
+        }
+    }
+
+    fn visible_courses(&self) -> Vec<&Course> {
+        let has_visible = self.courses.iter().any(|c| !c.hidden);
+        self.courses
+            .iter()
+            .filter(|course| self.show_hidden || !course.hidden || !has_visible)
+            .collect()
+    }
+
+    fn sidebar_rows(&self) -> Vec<SidebarRow> {
+        let query = if self.focus == Focus::Courses {
+            self.filter_query.trim().to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let today = CivilDate::today_utc();
+        let current_ay = AcademicYear::from_date(today);
+
+        let mut groups: BTreeMap<Option<AcademicYear>, Vec<&Course>> = BTreeMap::new();
+        for course in self.visible_courses() {
+            if !query.is_empty()
+                && !course.fullname.to_ascii_lowercase().contains(&query)
+                && !course.shortname.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let key = dates::detect_course_year(
+                &course.fullname,
+                &course.shortname,
+                course.startdate,
+                today,
+            );
+            groups.entry(key).or_default().push(course);
+        }
+
+        let mut ordered_keys: Vec<Option<AcademicYear>> = groups.keys().copied().collect();
+        ordered_keys.sort_by(|a, b| match (a, b) {
+            (Some(ya), Some(yb)) => yb.cmp(ya),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+
+        let mut rows = Vec::new();
+        for key in ordered_keys {
+            let Some(courses) = groups.get(&key) else {
+                continue;
+            };
+            let label = match key {
+                Some(ay) => ay.label(),
+                None => "Other".to_owned(),
+            };
+            let is_current = key == Some(current_ay);
+            let collapsed = query.is_empty() && self.collapsed_years.contains(&key);
+            rows.push(SidebarRow::YearGroup {
+                key,
+                label,
+                count: courses.len(),
+                is_current,
+                collapsed,
+            });
+            if !collapsed {
+                for course in courses {
+                    rows.push(SidebarRow::Course((*course).clone()));
+                }
+            }
+        }
+        rows
+    }
+
     fn restore_course_selection(&mut self, previous_id: Option<u64>) {
-        let filtered = self.filtered_courses();
-        if let Some(prev_id) = previous_id
-            && let Some(pos) = filtered.iter().position(|c| c.id == prev_id)
-        {
-            self.selected_course.select(Some(pos));
+        if !self.initialized_year_folds {
+            self.init_year_folds();
             self.clamp_selections();
             return;
+        }
+        let rows = self.sidebar_rows();
+        if let Some(prev_id) = previous_id
+            && let Some(pos) = rows
+                .iter()
+                .position(|row| matches!(row, SidebarRow::Course(c) if c.id == prev_id))
+        {
+            self.selected_course.select(Some(pos));
+            self.active_course_id = Some(prev_id);
+            self.clamp_selections();
+            return;
+        }
+        if let Some((pos, id)) = rows.iter().enumerate().find_map(|(i, row)| match row {
+            SidebarRow::Course(c) => Some((i, c.id)),
+            SidebarRow::YearGroup { .. } => None,
+        }) {
+            self.selected_course.select(Some(pos));
+            self.active_course_id = Some(id);
         }
         self.clamp_selections();
         self.on_course_changed();
@@ -1175,29 +1323,13 @@ impl App {
             .is_some_and(|id| live.loading_sections.contains(&id))
     }
 
-    fn filtered_courses(&self) -> Vec<&Course> {
-        let query = self.filter_query.trim().to_ascii_lowercase();
-        let has_visible = self.courses.iter().any(|c| !c.hidden);
-        self.courses
-            .iter()
-            .filter(|course| self.show_hidden || !course.hidden || !has_visible)
-            .filter(|course| {
-                query.is_empty()
-                    || self.focus != Focus::Courses
-                    || course.fullname.to_ascii_lowercase().contains(&query)
-                    || course.shortname.to_ascii_lowercase().contains(&query)
-            })
-            .collect()
-    }
-
     fn active_course(&self) -> Option<&Course> {
-        let courses = self.filtered_courses();
-        let idx = self.selected_course.selected()?;
-        courses.get(idx).copied()
+        let id = self.active_course_id?;
+        self.courses.iter().find(|c| c.id == id)
     }
 
     fn active_course_id(&self) -> Option<u64> {
-        self.active_course().map(|course| course.id)
+        self.active_course_id
     }
 
     fn apply_initial_week_fold(&mut self) {
@@ -1371,13 +1503,16 @@ impl App {
     }
 
     fn clamp_selections(&mut self) {
-        let course_count = self.filtered_courses().len();
-        if course_count == 0 {
+        let sidebar_rows = self.sidebar_rows();
+        if sidebar_rows.is_empty() {
             self.selected_course.select(None);
         } else {
             let current = self.selected_course.selected().unwrap_or(0);
-            self.selected_course
-                .select(Some(current.min(course_count - 1)));
+            let clamped = current.min(sidebar_rows.len() - 1);
+            self.selected_course.select(Some(clamped));
+            if let Some(SidebarRow::Course(c)) = sidebar_rows.get(clamped) {
+                self.active_course_id = Some(c.id);
+            }
         }
 
         let row_count = self.outline_rows().len();
@@ -1520,14 +1655,20 @@ impl App {
     }
 
     fn handle_courses_key(&mut self, key: KeyEvent) {
-        let count = self.filtered_courses().len();
+        let rows = self.sidebar_rows();
+        let count = rows.len();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if count > 0 => {
                 let prev = self.selected_course.selected().unwrap_or(0);
                 let next = prev.saturating_sub(1);
                 if next != prev {
                     self.selected_course.select(Some(next));
-                    self.on_course_changed();
+                    if let Some(SidebarRow::Course(c)) = rows.get(next)
+                        && self.active_course_id != Some(c.id)
+                    {
+                        self.active_course_id = Some(c.id);
+                        self.on_course_changed();
+                    }
                 }
             }
             KeyCode::Down | KeyCode::Char('j') if count > 0 => {
@@ -1535,12 +1676,61 @@ impl App {
                 let next = (prev + 1).min(count - 1);
                 if next != prev {
                     self.selected_course.select(Some(next));
-                    self.on_course_changed();
+                    if let Some(SidebarRow::Course(c)) = rows.get(next)
+                        && self.active_course_id != Some(c.id)
+                    {
+                        self.active_course_id = Some(c.id);
+                        self.on_course_changed();
+                    }
                 }
             }
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter if count > 0 => {
-                self.focus = Focus::Content;
+            KeyCode::Char(' ') if count > 0 => {
+                if let Some(SidebarRow::YearGroup { key, .. }) = self
+                    .selected_course
+                    .selected()
+                    .and_then(|idx| rows.get(idx))
+                {
+                    if !self.collapsed_years.remove(key) {
+                        self.collapsed_years.insert(*key);
+                    }
+                    self.clamp_selections();
+                }
+            }
+            KeyCode::Char('z') => {
+                for row in &rows {
+                    if let SidebarRow::YearGroup { key, .. } = row {
+                        self.collapsed_years.insert(*key);
+                    }
+                }
                 self.clamp_selections();
+            }
+            KeyCode::Char('Z') => {
+                self.collapsed_years.clear();
+                self.clamp_selections();
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter if count > 0 => {
+                if let Some(row) = self
+                    .selected_course
+                    .selected()
+                    .and_then(|idx| rows.get(idx))
+                {
+                    match row {
+                        SidebarRow::YearGroup { key, .. } => {
+                            if !self.collapsed_years.remove(key) {
+                                self.collapsed_years.insert(*key);
+                            }
+                            self.clamp_selections();
+                        }
+                        SidebarRow::Course(c) => {
+                            if self.active_course_id != Some(c.id) {
+                                self.active_course_id = Some(c.id);
+                                self.on_course_changed();
+                            }
+                            self.focus = Focus::Content;
+                            self.clamp_selections();
+                        }
+                    }
+                }
             }
             KeyCode::Esc if !self.filter_query.is_empty() => {
                 self.filter_query.clear();
@@ -2820,15 +3010,29 @@ impl App {
                 MouseEventKind::Down(MouseButton::Left) => {
                     let index =
                         self.selected_course.offset() + usize::from(pos.y - self.courses_area.y);
-                    let count = self.filtered_courses().len();
-                    if index < count {
+                    let rows = self.sidebar_rows();
+                    if let Some(row) = rows.get(index) {
                         let already_selected = self.selected_course.selected() == Some(index);
                         self.selected_course.select(Some(index));
-                        if already_selected {
-                            self.focus = Focus::Content;
-                        } else {
-                            self.focus = Focus::Courses;
-                            self.on_course_changed();
+                        match row {
+                            SidebarRow::YearGroup { key, .. } => {
+                                self.focus = Focus::Courses;
+                                if !self.collapsed_years.remove(key) {
+                                    self.collapsed_years.insert(*key);
+                                }
+                                self.clamp_selections();
+                            }
+                            SidebarRow::Course(c) => {
+                                if already_selected {
+                                    self.focus = Focus::Content;
+                                } else {
+                                    self.focus = Focus::Courses;
+                                    if self.active_course_id != Some(c.id) {
+                                        self.active_course_id = Some(c.id);
+                                        self.on_course_changed();
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2913,7 +3117,7 @@ impl App {
         } else {
             chrome.border
         };
-        let visible_count = self.filtered_courses().len();
+        let visible_count = self.visible_courses().len();
         let title = if self.courses.is_empty() {
             " Courses ".to_owned()
         } else {
@@ -2953,8 +3157,8 @@ impl App {
                 .then(|| self.selected_course.offset() + usize::from(pos.y - list_area.y))
         });
 
-        let courses = self.filtered_courses();
-        if courses.is_empty() {
+        let rows = self.sidebar_rows();
+        if rows.is_empty() {
             let empty_msg = if self.courses.is_empty() {
                 "No courses loaded."
             } else {
@@ -2967,20 +3171,54 @@ impl App {
             return;
         }
 
-        let items: Vec<ListItem<'static>> = courses
+        let row_width = usize::from(list_area.width).saturating_sub(1);
+        let items: Vec<ListItem<'static>> = rows
             .iter()
             .enumerate()
-            .map(|(index, course)| {
-                let star = if course.is_favourite { "★ " } else { "  " };
+            .map(|(index, row)| {
                 let mut style = chrome.panel();
                 if hovered == Some(index) && self.selected_course.selected() != Some(index) {
                     style = style.add_modifier(Modifier::UNDERLINED);
                 }
-                let line = Line::from(vec![
-                    Span::styled(star, Style::new().fg(chrome.accent)),
-                    Span::styled(course.fullname.clone(), Style::new().fg(chrome.text)),
-                ]);
-                ListItem::new(line).style(style)
+                match row {
+                    SidebarRow::YearGroup {
+                        label,
+                        count,
+                        is_current,
+                        collapsed,
+                        ..
+                    } => {
+                        let arrow = if *collapsed { "▸ " } else { "▾ " };
+                        let label_style = if *is_current {
+                            Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(chrome.muted).add_modifier(Modifier::BOLD)
+                        };
+                        let count_style = if *is_current {
+                            Style::new().fg(chrome.accent)
+                        } else {
+                            Style::new().fg(chrome.muted)
+                        };
+                        let line = right_aligned_line(
+                            vec![
+                                Span::styled(arrow, label_style),
+                                Span::styled(label.clone(), label_style),
+                            ],
+                            Span::styled(format!("({count})"), count_style),
+                            row_width,
+                        );
+                        ListItem::new(line).style(style)
+                    }
+                    SidebarRow::Course(course) => {
+                        let star = if course.is_favourite { "★ " } else { "  " };
+                        let line = Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(star, Style::new().fg(chrome.accent)),
+                            Span::styled(course.fullname.clone(), Style::new().fg(chrome.text)),
+                        ]);
+                        ListItem::new(line).style(style)
+                    }
+                }
             })
             .collect();
 

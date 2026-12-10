@@ -45,8 +45,8 @@ pub fn demo_data() -> DemoData {
         },
         Course {
             id: 103,
-            shortname: "PF-2026".into(),
-            fullname: "Functional Programming".into(),
+            shortname: "PF-2025/26".into(),
+            fullname: "Functional Programming (25/26)".into(),
             summary: "OCaml, algebraic data types, type inference, monads, and laziness.".into(),
             is_favourite: false,
             hidden: false,
@@ -57,8 +57,8 @@ pub fn demo_data() -> DemoData {
         },
         Course {
             id: 104,
-            shortname: "SK-2026".into(),
-            fullname: "Computer Networks".into(),
+            shortname: "SK-2025/2026".into(),
+            fullname: "Computer Networks 2025/2026".into(),
             summary: "TCP/IP, routing protocols, DNS, TLS, and socket programming.".into(),
             is_favourite: false,
             hidden: false,

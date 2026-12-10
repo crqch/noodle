@@ -28,6 +28,193 @@ impl CivilDate {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AcademicYear {
+    /// Starting calendar year of the academic year (e.g. `2025` for `2025/2026`).
+    pub start_year: i32,
+}
+
+impl AcademicYear {
+    pub fn from_date(date: CivilDate) -> Self {
+        // Academic year starts in September/October (month >= 9).
+        let start_year = if date.month >= 9 {
+            date.year
+        } else {
+            date.year - 1
+        };
+        Self { start_year }
+    }
+
+    pub fn label(self) -> String {
+        format!("{}/{}", self.start_year, self.start_year + 1)
+    }
+}
+
+/// Determines the academic year for a course by first parsing its name/shortname
+/// (supporting `2025/2026`, `2025/26`, `(25/26)`, `2026`, plus semester hints like
+/// `letni`/`zimowy`/`L`/`Z`) and falling back to Moodle's internal `startdate` metadata.
+pub fn detect_course_year(
+    fullname: &str,
+    shortname: &str,
+    startdate: Option<i64>,
+    today: CivilDate,
+) -> Option<AcademicYear> {
+    let combined = format!("{fullname} {shortname}");
+    if let Some(year) = parse_academic_year_from_text(&combined, startdate, today) {
+        return Some(year);
+    }
+    startdate
+        .filter(|ts| *ts > 0)
+        .map(|ts| AcademicYear::from_date(CivilDate::from_unix_secs(ts)))
+}
+
+fn parse_academic_year_from_text(
+    text: &str,
+    startdate: Option<i64>,
+    today: CivilDate,
+) -> Option<AcademicYear> {
+    // 1. Explicit slash/hyphen academic year ranges:
+    //    `2025/2026`, `2025/26`, `(25/26)`, `2025-2026`, `2025-26`
+    for token in text.split(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '(' | ')' | '[' | ']' | ',' | ';' | ':')
+    }) {
+        if let Some(ay) = parse_year_pair_token(token) {
+            return Some(ay);
+        }
+    }
+
+    // 2. Single 4-digit year token (e.g. `2026`, `AiSD-2026`, `2026L`, `2026Z`)
+    let lower = text.to_lowercase();
+    let is_summer = lower.contains("letni")
+        || lower.contains("spring")
+        || lower.contains("summer")
+        || has_semester_suffix(&lower, 'l');
+    let is_winter = lower.contains("zimow")
+        || lower.contains("winter")
+        || lower.contains("autumn")
+        || lower.contains("fall")
+        || has_semester_suffix(&lower, 'z');
+
+    if let Some(year) = extract_single_four_digit_year(text) {
+        if is_summer {
+            return Some(AcademicYear {
+                start_year: year - 1,
+            });
+        }
+        if is_winter {
+            return Some(AcademicYear { start_year: year });
+        }
+        // Use Moodle's internal `startdate` to disambiguate single-year courses if it matches.
+        if let Some(ts) = startdate.filter(|t| *t > 0) {
+            let sd = CivilDate::from_unix_secs(ts);
+            if sd.year == year {
+                return Some(AcademicYear::from_date(sd));
+            }
+        }
+        // Otherwise align with current academic year if `year` matches either boundary.
+        let current = AcademicYear::from_date(today);
+        if year == current.start_year {
+            return Some(current);
+        }
+        if year == current.start_year + 1 && today.month <= 8 {
+            return Some(current);
+        }
+        return Some(AcademicYear { start_year: year });
+    }
+
+    None
+}
+
+fn parse_year_pair_token(token: &str) -> Option<AcademicYear> {
+    let trimmed = token.trim_matches(|ch: char| !ch.is_ascii_digit());
+    let sep = if trimmed.contains('/') {
+        '/'
+    } else if trimmed.contains('-') {
+        '-'
+    } else {
+        return None;
+    };
+    let mut parts = trimmed.split(sep);
+    let first = parts.next()?;
+    let second = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    match (first.len(), second.len()) {
+        // 2025/2026
+        (4, 4) => {
+            let y1: i32 = first.parse().ok()?;
+            let y2: i32 = second.parse().ok()?;
+            if (2000..=2099).contains(&y1) && y2 == y1 + 1 {
+                Some(AcademicYear { start_year: y1 })
+            } else {
+                None
+            }
+        }
+        // 2025/26
+        (4, 2) => {
+            let y1: i32 = first.parse().ok()?;
+            let y2: i32 = second.parse().ok()?;
+            if (2000..=2099).contains(&y1) && y2 == (y1 + 1) % 100 {
+                Some(AcademicYear { start_year: y1 })
+            } else {
+                None
+            }
+        }
+        // 25/26
+        (2, 2) => {
+            let y1: i32 = first.parse().ok()?;
+            let y2: i32 = second.parse().ok()?;
+            if (10..=99).contains(&y1) && y2 == (y1 + 1) % 100 {
+                Some(AcademicYear {
+                    start_year: 2000 + y1,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_single_four_digit_year(text: &str) -> Option<i32> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let slice = &bytes[i..i + 4];
+        if slice.iter().all(u8::is_ascii_digit) {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let after_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
+            if before_ok
+                && after_ok
+                && let Ok(s) = std::str::from_utf8(slice)
+                && let Ok(year) = s.parse::<i32>()
+                && (2005..=2099).contains(&year)
+            {
+                return Some(year);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_semester_suffix(lower: &str, suffix: char) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        if bytes[i..i + 4].iter().all(u8::is_ascii_digit) && bytes[i + 4] == suffix as u8 {
+            let after_ok = i + 5 == bytes.len() || !bytes[i + 5].is_ascii_alphabetic();
+            if after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn format_unix_datetime(secs: i64) -> String {
     if secs <= 0 {
         return "—".to_owned();
@@ -479,5 +666,46 @@ mod tests {
         assert_eq!(format_unix_datetime(ts), "2026-12-10 14:30 UTC");
         assert_eq!(format_relative_delta(3 * 86_400 + 2 * 3600), "in 3d 2h");
         assert_eq!(format_relative_delta(-3600 - 15 * 60), "1h 15m ago");
+    }
+
+    #[test]
+    fn detects_course_academic_years_from_name_patterns_and_metadata() {
+        let today = CivilDate {
+            year: 2026,
+            month: 12,
+            day: 10,
+        };
+        assert_eq!(
+            detect_course_year("Algorytmy 2025/2026", "AiSD", None, today),
+            Some(AcademicYear { start_year: 2025 })
+        );
+        assert_eq!(
+            detect_course_year("Systemy Operacyjne 2025/26", "SO", None, today),
+            Some(AcademicYear { start_year: 2025 })
+        );
+        assert_eq!(
+            detect_course_year("Programowanie Funkcyjne (25/26)", "PF", None, today),
+            Some(AcademicYear { start_year: 2025 })
+        );
+        assert_eq!(
+            detect_course_year("Sieci Komputerowe", "SK-2026", None, today),
+            Some(AcademicYear { start_year: 2026 })
+        );
+        assert_eq!(
+            detect_course_year("Bazy Danych 2026 letni", "BD", None, today),
+            Some(AcademicYear { start_year: 2025 })
+        );
+        // Fallback to Moodle startdate metadata (Oct 2024 -> 2024/2025)
+        let oct_2024 = CivilDate {
+            year: 2024,
+            month: 10,
+            day: 1,
+        }
+        .to_days()
+            * SECONDS_PER_DAY;
+        assert_eq!(
+            detect_course_year("Discrete Mathematics", "MD", Some(oct_2024), today),
+            Some(AcademicYear { start_year: 2024 })
+        );
     }
 }
