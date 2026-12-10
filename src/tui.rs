@@ -1604,17 +1604,23 @@ impl App {
                     }
                 }
                 KeyCode::Up => {
-                    self.filter_active = false;
-                    match self.focus {
-                        Focus::Courses => self.handle_courses_key(key),
-                        Focus::Content => self.handle_content_key(key),
+                    if self.focus == Focus::Content {
+                        self.filter_active = false;
+                        self.handle_content_key(key);
                     }
                 }
                 KeyCode::Down => {
                     self.filter_active = false;
-                    match self.focus {
-                        Focus::Courses => self.handle_courses_key(key),
-                        Focus::Content => self.handle_content_key(key),
+                    if self.focus == Focus::Content {
+                        self.handle_content_key(key);
+                    } else if let Some(SidebarRow::Course(c)) = self
+                        .selected_course
+                        .selected()
+                        .and_then(|idx| self.sidebar_rows().get(idx).cloned())
+                        && self.active_course_id != Some(c.id)
+                    {
+                        self.active_course_id = Some(c.id);
+                        self.on_course_changed();
                     }
                 }
                 KeyCode::Backspace => {
@@ -1693,10 +1699,12 @@ impl App {
         let rows = self.sidebar_rows();
         let count = rows.len();
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') if count > 0 => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 let prev = self.selected_course.selected().unwrap_or(0);
-                let next = prev.saturating_sub(1);
-                if next != prev {
+                if count == 0 || prev == 0 {
+                    self.filter_active = true;
+                } else {
+                    let next = prev - 1;
                     self.selected_course.select(Some(next));
                     if let Some(SidebarRow::Course(c)) = rows.get(next)
                         && self.active_course_id != Some(c.id)
