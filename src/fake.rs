@@ -6,7 +6,6 @@ use crate::model::{
 
 pub struct DemoData {
     pub site_name: String,
-    pub user_fullname: String,
     pub courses: Vec<Course>,
     pub sections: BTreeMap<u64, Vec<Section>>,
     pub forum_discussions: BTreeMap<u64, Vec<ForumDiscussion>>,
@@ -532,7 +531,6 @@ pub fn demo_data() -> DemoData {
 
     DemoData {
         site_name: "SKOS Demo Moodle".into(),
-        user_fullname: "Demo Student".into(),
         courses,
         sections,
         forum_discussions,

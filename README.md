@@ -83,8 +83,10 @@ noodle
 | `Enter` / `→` / `l` (on course) | Focus course content pane |
 | `z` / `Z` | Collapse / expand all semester groups |
 | `H` | Toggle showing archived (hidden) Moodle courses |
+| `u` | Show upcoming assignment deadlines across courses |
 | `r` | Force refresh courses and active course |
 | `t` | Open appearance & download directory settings |
+| `?` | Show keybindings help overlay |
 | `q` | Quit Noodle |
 
 ### Course outline & views
@@ -102,6 +104,7 @@ noodle
 | `d` / `D` | Download selected file, folder, or entire week (`D` downloads all files in a folder/assignment) |
 | `o` | Open file or activity URL externally via `xdg-open` |
 | `a` | Attach a local file (e.g. `.typ` / `.tex`) to the current week (`Tab` autocompletes paths) |
+| `c` (on local `.typ`/`.tex`) | Compile with `typst compile` / `pdflatex` and auto-link the resulting `.pdf` |
 | `e` (on local file) | Edit file in `$VISUAL` / `$EDITOR` (auto-links sibling `.pdf` on return) |
 | `v` (on local `.typ`/`.tex`) | Preview source file inline |
 | `p` / `P` (on local file) | Open (or link) companion `.pdf` / manually change or unlink companion `.pdf` |

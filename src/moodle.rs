@@ -306,6 +306,32 @@ impl MoodleClient {
 
         Ok(parse_assignment_details(raw_assign, status))
     }
+
+    pub async fn get_courses_assignments(
+        &self,
+        course_ids: &[u64],
+    ) -> Result<Vec<(u64, AssignmentDetails)>, MoodleError> {
+        if course_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owned_params: Vec<(String, String)> = course_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (format!("courseids[{i}]"), id.to_string()))
+            .collect();
+        let params: Vec<(&str, &str)> = owned_params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let resp: AssignCoursesResponse = self.call("mod_assign_get_assignments", &params).await?;
+        let mut results = Vec::new();
+        for course in resp.courses {
+            for assign in course.assignments {
+                results.push((course.id, parse_assignment_details(assign, None)));
+            }
+        }
+        Ok(results)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -411,6 +437,8 @@ struct AssignCoursesResponse {
 
 #[derive(Debug, Deserialize)]
 struct RawAssignCourse {
+    #[serde(default)]
+    id: u64,
     #[serde(default)]
     assignments: Vec<RawAssignment>,
 }

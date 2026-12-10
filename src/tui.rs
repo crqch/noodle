@@ -139,6 +139,22 @@ struct ThemePickerModal {
 }
 
 #[derive(Clone)]
+struct DeadlineItem {
+    course_id: u64,
+    course_shortname: String,
+    cmid: u64,
+    name: String,
+    due_date: i64,
+    details: AssignmentDetails,
+}
+
+struct DeadlinesModal {
+    items: Vec<DeadlineItem>,
+    selected: ListState,
+    loading: bool,
+}
+
+#[derive(Clone)]
 enum SidebarRow {
     YearGroup {
         key: Option<AcademicTerm>,
@@ -181,8 +197,6 @@ struct LiveSession {
     client: MoodleClient,
     user_id: u64,
     cache: DiskCache,
-    tx: mpsc::UnboundedSender<BgMessage>,
-    rx: mpsc::UnboundedReceiver<BgMessage>,
     loading_courses_list: bool,
     loading_sections: BTreeSet<u64>,
     refreshed_sections: BTreeSet<u64>,
@@ -240,13 +254,22 @@ enum BgMessage {
         module_id: u64,
         result: Result<AssignmentDetails, String>,
     },
+    DeadlinesLoaded(Result<Vec<(u64, AssignmentDetails)>, String>),
+    CompileFinished {
+        section_id: u64,
+        entry_id: u64,
+        entry_name: String,
+        source_path: String,
+        result: Result<String, String>,
+    },
 }
 
 pub struct App {
     site_label: String,
-    user_label: String,
     is_demo: bool,
     live: Option<LiveSession>,
+    bg_tx: mpsc::UnboundedSender<BgMessage>,
+    bg_rx: mpsc::UnboundedReceiver<BgMessage>,
     picker: Option<Picker>,
     config: Config,
     local_state: LocalState,
@@ -269,6 +292,8 @@ pub struct App {
     filter_query: String,
     settings: Option<Settings>,
     theme_picker: Option<ThemePickerModal>,
+    deadlines_modal: Option<DeadlinesModal>,
+    show_help: bool,
     add_local_modal: Option<AddLocalModal>,
     link_picker: Option<LinkPickerModal>,
     pending_editor: Option<PathBuf>,
@@ -289,13 +314,15 @@ impl App {
         let mut selected_row = ListState::default();
         selected_row.select(Some(0));
 
+        let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let theme_picker =
             (!config.theme_configured).then(|| ThemePickerModal::for_theme(config.theme));
         let mut app = Self {
             site_label: demo.site_name,
-            user_label: demo.user_fullname,
             is_demo: true,
             live: None,
+            bg_tx,
+            bg_rx,
             picker: None,
             config,
             local_state: LocalState::default(),
@@ -318,6 +345,8 @@ impl App {
             filter_query: String::new(),
             settings: None,
             theme_picker,
+            deadlines_modal: None,
+            show_help: false,
             add_local_modal: None,
             link_picker: None,
             pending_editor: None,
@@ -341,7 +370,7 @@ impl App {
     ) -> Result<Self, String> {
         let client = MoodleClient::new(&session.base_url, &session.wstoken)
             .map_err(|err| err.to_string())?;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (bg_tx, bg_rx) = mpsc::unbounded_channel();
 
         let courses = cache.courses.clone();
         let sections = cache.sections.clone();
@@ -362,8 +391,6 @@ impl App {
             client,
             user_id: session.user_id,
             cache,
-            tx,
-            rx,
             loading_courses_list: false,
             loading_sections: BTreeSet::new(),
             refreshed_sections: BTreeSet::new(),
@@ -373,9 +400,10 @@ impl App {
             (!config.theme_configured).then(|| ThemePickerModal::for_theme(config.theme));
         let mut app = Self {
             site_label: session.site_name,
-            user_label: session.fullname,
             is_demo: false,
             live: Some(live),
+            bg_tx,
+            bg_rx,
             picker: None,
             config,
             local_state,
@@ -398,6 +426,8 @@ impl App {
             filter_query: String::new(),
             settings: None,
             theme_picker,
+            deadlines_modal: None,
+            show_help: false,
             add_local_modal: None,
             link_picker: None,
             pending_editor: None,
@@ -435,7 +465,7 @@ impl App {
         live.loading_courses_list = true;
         let client = live.client.clone();
         let user_id = live.user_id;
-        let tx = live.tx.clone();
+        let tx = self.bg_tx.clone();
         tokio::spawn(async move {
             let result = client
                 .get_user_courses(user_id)
@@ -457,7 +487,7 @@ impl App {
         }
         live.loading_sections.insert(course_id);
         let client = live.client.clone();
-        let tx = live.tx.clone();
+        let tx = self.bg_tx.clone();
         tokio::spawn(async move {
             let result = client
                 .get_course_contents(course_id)
@@ -711,7 +741,224 @@ impl App {
                     self.status = format!("Failed to load assignment: {err}");
                 }
             },
+            BgMessage::DeadlinesLoaded(result) => match result {
+                Ok(entries) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    let week_ago = now - 7 * 86_400;
+                    let mut items = Vec::new();
+                    for (course_id, details) in entries {
+                        self.assignments.insert(details.cmid, details.clone());
+                        if let Some(due_date) = details.due_date
+                            && due_date >= week_ago
+                        {
+                            let shortname = self
+                                .courses
+                                .iter()
+                                .find(|c| c.id == course_id)
+                                .map(|c| c.shortname.clone())
+                                .unwrap_or_else(|| format!("Course {course_id}"));
+                            items.push(DeadlineItem {
+                                course_id,
+                                course_shortname: shortname,
+                                cmid: details.cmid,
+                                name: details.name.clone(),
+                                due_date,
+                                details,
+                            });
+                        }
+                    }
+                    items.sort_by_key(|item| item.due_date);
+                    let count = items.len();
+                    if let Some(modal) = &mut self.deadlines_modal {
+                        modal.items = items;
+                        modal.loading = false;
+                        if count > 0 {
+                            modal.selected.select(Some(0));
+                        }
+                    }
+                    self.status = format!("Found {count} upcoming deadlines");
+                }
+                Err(err) => {
+                    if let Some(modal) = &mut self.deadlines_modal {
+                        modal.loading = false;
+                    }
+                    self.status = format!("Failed to load deadlines: {err}");
+                }
+            },
+            BgMessage::CompileFinished {
+                section_id,
+                entry_id,
+                entry_name,
+                source_path,
+                result,
+            } => match result {
+                Ok(compiler) => {
+                    if let Some(pdf) = state::detect_companion_pdf(&source_path) {
+                        self.local_state
+                            .set_local_pdf(section_id, entry_id, Some(pdf.clone()));
+                        self.persist_local_state();
+                        let pdf_name = Path::new(&pdf)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or(pdf);
+                        self.status = format!("Compiled {entry_name} ({compiler}) → {pdf_name}");
+                    } else {
+                        self.status = format!("Compiled {entry_name} ({compiler})");
+                    }
+                }
+                Err(err) => {
+                    self.status = format!("Compile failed ({entry_name}): {err}");
+                }
+            },
         }
+    }
+
+    fn compile_local_entry(&mut self, section_id: u64, entry_id: u64) {
+        let Some(entry) = self
+            .local_state
+            .local_entries(section_id)
+            .iter()
+            .find(|e| e.id == entry_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !state::is_typst_or_latex(&entry.path) {
+            self.status = "Only .typ and .tex files can be compiled".into();
+            return;
+        }
+        let expanded = paths::expand_tilde(&entry.path);
+        if !expanded.is_file() {
+            self.status = format!("File not found: {}", expanded.display());
+            return;
+        }
+        let is_typst = entry.path.trim().to_ascii_lowercase().ends_with(".typ");
+        let compiler = if is_typst { "typst" } else { "pdflatex" };
+        let tx = self.bg_tx.clone();
+        let entry_name = entry.name.clone();
+        let source_path = entry.path.clone();
+        self.status = format!("Compiling {entry_name} with {compiler}...");
+
+        tokio::task::spawn_blocking(move || {
+            let parent = expanded
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let output = if is_typst {
+                Command::new("typst")
+                    .arg("compile")
+                    .arg(&expanded)
+                    .current_dir(&parent)
+                    .output()
+            } else {
+                Command::new("pdflatex")
+                    .arg("-interaction=nonstopmode")
+                    .arg("-halt-on-error")
+                    .arg(&expanded)
+                    .current_dir(&parent)
+                    .output()
+            };
+            let result = match output {
+                Ok(out) if out.status.success() => Ok(compiler.to_owned()),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let first_line = stderr
+                        .lines()
+                        .chain(stdout.lines())
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("compiler exited with error");
+                    Err(first_line.to_owned())
+                }
+                Err(err) => Err(format!("could not run {compiler}: {err}")),
+            };
+            let _ = tx.send(BgMessage::CompileFinished {
+                section_id,
+                entry_id,
+                entry_name,
+                source_path,
+                result,
+            });
+        });
+    }
+
+    fn open_deadlines_modal(&mut self) {
+        if self.live.is_none() {
+            let mut items = Vec::new();
+            for (course_id, sections) in &self.sections {
+                let shortname = self
+                    .courses
+                    .iter()
+                    .find(|c| c.id == *course_id)
+                    .map(|c| c.shortname.clone())
+                    .unwrap_or_default();
+                for section in sections {
+                    for module in &section.modules {
+                        if let Some(details) = self.assignments.get(&module.id)
+                            && let Some(due_date) = details.due_date
+                        {
+                            items.push(DeadlineItem {
+                                course_id: *course_id,
+                                course_shortname: shortname.clone(),
+                                cmid: details.cmid,
+                                name: details.name.clone(),
+                                due_date,
+                                details: details.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            items.sort_by_key(|i| i.due_date);
+            let mut selected = ListState::default();
+            if !items.is_empty() {
+                selected.select(Some(0));
+            }
+            self.deadlines_modal = Some(DeadlinesModal {
+                items,
+                selected,
+                loading: false,
+            });
+            return;
+        }
+
+        let today = CivilDate::today_utc();
+        let current_term = AcademicTerm::from_date(today);
+        let visible = self.visible_courses();
+        let mut target_ids: Vec<u64> = visible
+            .iter()
+            .filter(|c| {
+                dates::detect_course_term(&c.fullname, &c.shortname, c.startdate, c.enddate, today)
+                    == Some(current_term)
+            })
+            .map(|c| c.id)
+            .collect();
+        if target_ids.is_empty() {
+            target_ids = visible.iter().map(|c| c.id).collect();
+        }
+
+        self.deadlines_modal = Some(DeadlinesModal {
+            items: Vec::new(),
+            selected: ListState::default(),
+            loading: true,
+        });
+        let Some(live) = &self.live else {
+            return;
+        };
+        let client = live.client.clone();
+        let tx = self.bg_tx.clone();
+        self.status = "Loading upcoming deadlines...".into();
+        tokio::spawn(async move {
+            let result = client
+                .get_courses_assignments(&target_ids)
+                .await
+                .map_err(|err| err.user_message());
+            let _ = tx.send(BgMessage::DeadlinesLoaded(result));
+        });
     }
 
     fn request_forum_discussions(&mut self, module: &Module) {
@@ -723,7 +970,7 @@ impl App {
             return;
         };
         let client = live.client.clone();
-        let tx = live.tx.clone();
+        let tx = self.bg_tx.clone();
         let module_id = module.id;
         self.status = format!("Loading `{}`...", module.name);
         tokio::spawn(async move {
@@ -740,7 +987,7 @@ impl App {
             return;
         };
         let client = live.client.clone();
-        let tx = live.tx.clone();
+        let tx = self.bg_tx.clone();
         self.status = format!("Loading thread `{subject}`...");
         tokio::spawn(async move {
             let result = client
@@ -759,7 +1006,7 @@ impl App {
             return;
         };
         let client = live.client.clone();
-        let tx = live.tx.clone();
+        let tx = self.bg_tx.clone();
         let module_id = module.id;
         let instance = module.instance;
         self.status = format!("Loading `{}`...", module.name);
@@ -777,7 +1024,7 @@ impl App {
             return;
         };
         let client = live.client.clone();
-        let tx = live.tx.clone();
+        let tx = self.bg_tx.clone();
         let module_id = module.id;
         let fallback_url = module
             .contents
@@ -887,7 +1134,7 @@ impl App {
         }
 
         let client = live.client.clone();
-        let tx = live.tx.clone();
+        let tx = self.bg_tx.clone();
         let filename = file.filename.clone();
         let fileurl = file.fileurl.clone();
         self.status = format!("Downloading {filename}...");
@@ -934,7 +1181,7 @@ impl App {
         };
 
         let client = live.client.clone();
-        let tx = live.tx.clone();
+        let tx = self.bg_tx.clone();
         let total = jobs.len();
         self.status = format!("Downloading {total} files ({label})...");
 
@@ -1569,6 +1816,21 @@ impl App {
             return;
         }
 
+        if self.show_help {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+            ) {
+                self.show_help = false;
+            }
+            return;
+        }
+
+        if self.deadlines_modal.is_some() {
+            self.handle_deadlines_key(key);
+            return;
+        }
+
         if self.theme_picker.is_some() {
             self.handle_theme_picker_key(key);
             return;
@@ -1670,6 +1932,14 @@ impl App {
             }
             KeyCode::Char('t') => {
                 self.settings = Some(Settings::new());
+                return;
+            }
+            KeyCode::Char('?') => {
+                self.show_help = true;
+                return;
+            }
+            KeyCode::Char('u') => {
+                self.open_deadlines_modal();
                 return;
             }
             KeyCode::Char('r') => {
@@ -1803,6 +2073,103 @@ impl App {
                 self.clamp_selections();
             }
             _ => {}
+        }
+    }
+
+    fn handle_deadlines_key(&mut self, key: KeyEvent) {
+        let Some(modal) = &mut self.deadlines_modal else {
+            return;
+        };
+        let count = modal.items.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('u') | KeyCode::Char('q') => {
+                self.deadlines_modal = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') if count > 0 => {
+                let next = modal.selected.selected().unwrap_or(0).saturating_sub(1);
+                modal.selected.select(Some(next));
+            }
+            KeyCode::Down | KeyCode::Char('j') if count > 0 => {
+                let next = (modal.selected.selected().unwrap_or(0) + 1).min(count - 1);
+                modal.selected.select(Some(next));
+            }
+            KeyCode::Enter if count > 0 => {
+                if let Some(item) = modal
+                    .selected
+                    .selected()
+                    .and_then(|idx| modal.items.get(idx))
+                    .cloned()
+                {
+                    self.deadlines_modal = None;
+                    self.jump_to_assignment(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn jump_to_assignment(&mut self, item: DeadlineItem) {
+        let today = CivilDate::today_utc();
+        if let Some(course) = self.courses.iter().find(|c| c.id == item.course_id) {
+            let term = dates::detect_course_term(
+                &course.fullname,
+                &course.shortname,
+                course.startdate,
+                course.enddate,
+                today,
+            );
+            self.collapsed_years.remove(&term);
+        }
+        self.active_course_id = Some(item.course_id);
+        let rows = self.sidebar_rows();
+        if let Some(pos) = rows
+            .iter()
+            .position(|r| matches!(r, SidebarRow::Course(c) if c.id == item.course_id))
+        {
+            self.selected_course.select(Some(pos));
+        }
+        self.focus = Focus::Content;
+
+        let (section_id, section_name, module) = self
+            .sections
+            .get(&item.course_id)
+            .and_then(|sections| {
+                sections.iter().find_map(|s| {
+                    s.modules
+                        .iter()
+                        .find(|m| m.id == item.cmid)
+                        .map(|m| (s.id, s.name.clone(), m.clone()))
+                })
+            })
+            .unwrap_or_else(|| {
+                (
+                    0,
+                    item.course_shortname.clone(),
+                    Module {
+                        id: item.cmid,
+                        instance: Some(item.details.id),
+                        name: item.name.clone(),
+                        kind: ModuleKind::Assign,
+                        description: Some(item.details.intro.clone()),
+                        url: None,
+                        contents: item.details.intro_attachments.clone(),
+                        page_content: None,
+                    },
+                )
+            });
+
+        self.assignments.insert(module.id, item.details);
+        let loading = self.live.is_some();
+        self.view = ContentView::AssignmentView {
+            section_id,
+            section_name,
+            module: module.clone(),
+            scroll: 0,
+            selected_file: 0,
+            loading,
+        };
+        if loading {
+            self.request_assignment_details(item.course_id, &module);
         }
     }
 
@@ -2137,6 +2504,11 @@ impl App {
                 }
                 KeyCode::Char('e') if !path.as_os_str().is_empty() => {
                     self.pending_editor = Some(path);
+                }
+                KeyCode::Char('c') => {
+                    if let Some(entry_id) = local_entry_id {
+                        self.compile_local_entry(section_id, entry_id);
+                    }
                 }
                 KeyCode::Char('p') => {
                     if let Some(entry_id) = local_entry_id {
@@ -2761,6 +3133,14 @@ impl App {
                     });
                 }
             }
+            KeyCode::Char('c') if count > 0 => {
+                if let Some(OutlineRow::LocalFile {
+                    section_id, entry, ..
+                }) = self.selected_row.selected().and_then(|idx| rows.get(idx))
+                {
+                    self.compile_local_entry(*section_id, entry.id);
+                }
+            }
             KeyCode::Char('p') if count > 0 => {
                 if let Some(OutlineRow::LocalFile {
                     section_id, entry, ..
@@ -3148,6 +3528,9 @@ impl App {
         let pos = Position::new(event.column, event.row);
         self.pointer = Some(pos);
 
+        if self.show_help || self.deadlines_modal.is_some() {
+            return;
+        }
         if let Some(picker) = &mut self.theme_picker {
             if picker.list_area.contains(pos) {
                 match event.kind {
@@ -3331,6 +3714,12 @@ impl App {
         }
         if let Some(picker) = &mut self.theme_picker {
             render_theme_picker_modal(frame, full, picker, chrome);
+        }
+        if let Some(modal) = &mut self.deadlines_modal {
+            render_deadlines_modal(frame, full, modal, &self.local_state, chrome);
+        }
+        if self.show_help {
+            render_help_modal(frame, full, chrome);
         }
     }
 
@@ -3923,7 +4312,11 @@ impl App {
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect, chrome: Chrome) {
-        let hints = if self.theme_picker.is_some() {
+        let hints = if self.show_help {
+            "? / Esc Close help"
+        } else if self.deadlines_modal.is_some() {
+            "↑↓ Select   Enter Open assignment   Esc Close"
+        } else if self.theme_picker.is_some() {
             "↑↓ Preview theme   Enter Confirm   Esc Keep current"
         } else if self.settings.as_ref().is_some_and(Settings::is_editing) {
             "Enter Save   Esc Cancel"
@@ -3934,40 +4327,34 @@ impl App {
         } else if self.link_picker.is_some() {
             "↑↓/1-9 Select link   Enter Open   Esc Close"
         } else if self.add_local_modal.is_some() {
-            "Tab Complete   Enter Attach   Ctrl+U Clear   Esc Cancel"
+            "Tab Complete   Enter Confirm   Ctrl+U Clear   Esc Cancel"
         } else if matches!(self.view, ContentView::ImagePreview { .. }) {
-            "o Open externally   Esc/← Back   q Quit"
+            "o External   Esc/← Back   ? Help   q Quit"
         } else if matches!(self.view, ContentView::TextPreview { .. }) {
-            "↑↓ Scroll   g/Enter Links   e Edit   p/P PDF   o External   Esc/← Back   q Quit"
+            "↑↓ Scroll   g Links   e Edit   c Compile   p/P PDF   Esc/← Back   ? Help"
         } else if matches!(self.view, ContentView::ForumDiscussions { .. }) {
-            "↑↓ Select   Enter Open thread   o Browser   r Refresh   Esc/← Back   q Quit"
+            "↑↓ Select   Enter Open   o Browser   r Refresh   Esc/← Back   ? Help"
         } else if matches!(self.view, ContentView::ForumThread { .. }) {
-            "↑↓ Scroll   g Links   [/] Attachment   Enter/d File   Esc/← Threads   q Quit"
-        } else if matches!(self.view, ContentView::AssignmentView { .. }) {
-            "↑↓ Move   Enter Open   g Links   d Download   D All   x Done   Esc/← Back   q Quit"
-        } else if matches!(self.view, ContentView::Detail { .. }) {
-            "↑↓ Move   Enter Open   g Links   o External   d Download   D All   x Done   Esc/← Back"
+            "↑↓ Scroll   g Links   [/] Attachment   Enter/d File   Esc/← Back   ? Help"
+        } else if matches!(
+            self.view,
+            ContentView::AssignmentView { .. } | ContentView::Detail { .. }
+        ) {
+            "↑↓ Move   Enter Open   g Links   d/D Download   x Done   Esc/← Back   ? Help"
         } else if self.focus == Focus::Content {
-            "↑↓ Move   Enter Open   g Links   m Marks   a Local   p/P PDF   d Download   x Done"
+            "Enter Open   a Local   c Compile   m Marks   u Deadlines   x Done   ? Help   q Quit"
         } else {
-            "↑↓ Move   →/Enter Course   r Refresh   H Hidden   / Filter   t Settings   q Quit"
+            "↑↓ Move   → Course   / Search   u Deadlines   r Refresh   t Settings   ? Help   q Quit"
         };
 
-        let left = format!(" {} ({})", self.site_label, self.user_label);
-        let middle = if self.status.is_empty() {
+        let left_status = if self.status.is_empty() {
             String::new()
         } else {
-            format!(" • {}", self.status)
+            format!(" {}", self.status)
         };
 
         let line = right_aligned_line(
-            vec![
-                Span::styled(
-                    left,
-                    Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(middle, Style::new().fg(chrome.text)),
-            ],
+            vec![Span::styled(left_status, Style::new().fg(chrome.accent))],
             Span::styled(format!("{hints} "), Style::new().fg(chrome.muted)),
             usize::from(area.width),
         );
@@ -4761,6 +5148,184 @@ impl ThemePickerModal {
     }
 }
 
+fn render_deadlines_modal(
+    frame: &mut Frame,
+    area: Rect,
+    modal: &mut DeadlinesModal,
+    local_state: &LocalState,
+    chrome: Chrome,
+) {
+    let w = 80.min(area.width.saturating_sub(2)).max(32.min(area.width));
+    let h = 18
+        .min(area.height.saturating_sub(2))
+        .max(8.min(area.height));
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, popup);
+
+    let block = Block::bordered()
+        .title(" Upcoming Deadlines ")
+        .style(chrome.panel())
+        .border_style(Style::new().fg(chrome.accent));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let [list_rect, help_rect] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+    if modal.loading {
+        frame.render_widget(
+            Paragraph::new("Fetching assignment deadlines from Moodle...")
+                .style(Style::new().fg(chrome.muted).bg(chrome.panel)),
+            list_rect,
+        );
+    } else if modal.items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No upcoming assignment deadlines found.")
+                .style(Style::new().fg(chrome.muted).bg(chrome.panel)),
+            list_rect,
+        );
+    } else {
+        let row_width = usize::from(list_rect.width).saturating_sub(1);
+        let items: Vec<ListItem<'static>> = modal
+            .items
+            .iter()
+            .map(|item| {
+                let done = local_state.is_module_done(item.cmid);
+                let check = if done { "✓ " } else { "  " };
+                let title_style = if done {
+                    Style::new()
+                        .fg(chrome.muted)
+                        .add_modifier(Modifier::CROSSED_OUT)
+                } else {
+                    Style::new().fg(chrome.text)
+                };
+                let right = format!(
+                    "{} · {}",
+                    dates::format_unix_date(item.due_date),
+                    dates::format_relative_due(item.due_date)
+                );
+                let line = right_aligned_line(
+                    vec![
+                        Span::styled(check, Style::new().fg(chrome.accent)),
+                        Span::styled(
+                            format!("[{}] ", item.course_shortname),
+                            Style::new().fg(chrome.accent),
+                        ),
+                        Span::styled(item.name.clone(), title_style),
+                    ],
+                    Span::styled(right, Style::new().fg(chrome.muted)),
+                    row_width,
+                );
+                ListItem::new(line).style(chrome.panel())
+            })
+            .collect();
+        let list = List::new(items)
+            .style(chrome.panel())
+            .highlight_style(chrome.selection().add_modifier(Modifier::BOLD));
+        frame.render_stateful_widget(list, list_rect, &mut modal.selected);
+    }
+
+    frame.render_widget(
+        Paragraph::new("↑↓ Select   Enter Jump to assignment   Esc Close")
+            .style(Style::new().fg(chrome.muted).bg(chrome.panel)),
+        help_rect,
+    );
+}
+
+fn render_help_modal(frame: &mut Frame, area: Rect, chrome: Chrome) {
+    let w = 74.min(area.width.saturating_sub(2)).max(36.min(area.width));
+    let h = 24
+        .min(area.height.saturating_sub(2))
+        .max(12.min(area.height));
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, popup);
+
+    let block = Block::bordered()
+        .title(" Noodle Keybindings ")
+        .style(chrome.panel())
+        .border_style(Style::new().fg(chrome.accent));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let rows: &[(&str, &str)] = &[
+        ("Navigation", ""),
+        (
+            "  ↑/↓, k/j",
+            "Move selection or scroll (↑ from top opens search)",
+        ),
+        ("  ←/→, h/l, Tab", "Switch panes / step back from views"),
+        (
+            "  Enter / Space",
+            "Open item, fold/unfold section or semester",
+        ),
+        ("  z / Z", "Collapse all / expand all in focused pane"),
+        ("  /", "Search courses or filter items in current course"),
+        ("Files, Links & Activities", ""),
+        (
+            "  d / D",
+            "Download file, folder, or week (D = all in detail view)",
+        ),
+        ("  o", "Open file or activity externally via xdg-open"),
+        ("  i", "Open section description reader"),
+        ("  g", "Open hyperlinks in description, page, post, or task"),
+        ("  u", "Show upcoming assignment deadlines across courses"),
+        ("Local Study Tools", ""),
+        ("  x", "Mark / unmark entry or entire week as done"),
+        (
+            "  m",
+            "Set weekly marks (earned/max) and auto-sum course pts",
+        ),
+        (
+            "  a / Delete",
+            "Attach local file (.typ/.tex/pdf) / unlink local file",
+        ),
+        ("  c", "Compile attached .typ (typst) or .tex (pdflatex)"),
+        (
+            "  e / v",
+            "Edit local file in $EDITOR / preview source inline",
+        ),
+        (
+            "  p / P",
+            "Open (or link) companion .pdf / change or unlink .pdf",
+        ),
+        ("General", ""),
+        ("  r / H", "Force refresh Moodle / toggle archived courses"),
+        (
+            "  t / ? / q",
+            "Theme & download settings / this help / quit",
+        ),
+    ];
+
+    let lines: Vec<Line> = rows
+        .iter()
+        .map(|(key, desc)| {
+            if desc.is_empty() {
+                Line::from(Span::styled(
+                    *key,
+                    Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                Line::from(vec![
+                    Span::styled(format!("{key:<18}"), Style::new().fg(chrome.accent)),
+                    Span::styled(*desc, Style::new().fg(chrome.text)),
+                ])
+            }
+        })
+        .collect();
+
+    frame.render_widget(Paragraph::new(lines).style(chrome.panel()), inner);
+}
+
 fn render_theme_picker_modal(
     frame: &mut Frame,
     area: Rect,
@@ -5121,32 +5686,20 @@ pub async fn run(mut app: App) -> Result<(), String> {
             break;
         }
 
-        if let Some(live) = &mut app.live {
-            tokio::select! {
-                maybe_event = events.next() => {
-                    let Some(next_event) = maybe_event else { break; };
-                    match next_event.map_err(|err| err.to_string())? {
-                        Event::Key(key) => app.handle_key(key),
-                        Event::Mouse(mouse) => app.handle_mouse(mouse),
-                        Event::Resize(..) => {}
-                        _ => {}
-                    }
-                }
-                maybe_bg = live.rx.recv() => {
-                    if let Some(msg) = maybe_bg {
-                        app.handle_bg_message(msg);
-                    }
+        tokio::select! {
+            maybe_event = events.next() => {
+                let Some(next_event) = maybe_event else { break; };
+                match next_event.map_err(|err| err.to_string())? {
+                    Event::Key(key) => app.handle_key(key),
+                    Event::Mouse(mouse) => app.handle_mouse(mouse),
+                    Event::Resize(..) => {}
+                    _ => {}
                 }
             }
-        } else {
-            let Some(next_event) = events.next().await else {
-                break;
-            };
-            match next_event.map_err(|err| err.to_string())? {
-                Event::Key(key) => app.handle_key(key),
-                Event::Mouse(mouse) => app.handle_mouse(mouse),
-                Event::Resize(..) => {}
-                _ => {}
+            maybe_bg = app.bg_rx.recv() => {
+                if let Some(msg) = maybe_bg {
+                    app.handle_bg_message(msg);
+                }
             }
         }
     }
