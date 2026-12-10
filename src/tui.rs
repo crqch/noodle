@@ -3696,18 +3696,16 @@ impl App {
                         collapsed,
                         ..
                     } => {
-                        let is_description_only = *module_count == 0 && !summary.trim().is_empty();
-                        let prefix = if is_description_only {
+                        let is_empty = *module_count == 0;
+                        let is_description_only = is_empty && !summary.trim().is_empty();
+                        let prefix = if is_empty {
                             if *done { "✓ " } else { "  " }
+                        } else if *done {
+                            if *collapsed { "▸ ✓ " } else { "▾ ✓ " }
+                        } else if *collapsed {
+                            "▸ "
                         } else {
-                            let arrow = if *collapsed { "▸" } else { "▾" };
-                            if *done {
-                                if *collapsed { "▸ ✓ " } else { "▾ ✓ " }
-                            } else if arrow == "▸" {
-                                "▸ "
-                            } else {
-                                "▾ "
-                            }
+                            "▾ "
                         };
                         let title_style = if *done {
                             Style::new()
@@ -3718,7 +3716,7 @@ impl App {
                         } else {
                             Style::new().fg(chrome.text).add_modifier(Modifier::BOLD)
                         };
-                        let count_label = if is_description_only {
+                        let status_label = if is_description_only {
                             if *done {
                                 "info ✓".to_owned()
                             } else {
@@ -3731,12 +3729,12 @@ impl App {
                         } else if *done_count > 0 {
                             format!("{done_count}/{module_count}")
                         } else {
-                            format!("({module_count})")
+                            String::new()
                         };
-                        let right_label = if *is_current_week {
-                            format!("this week  {count_label}")
-                        } else {
-                            count_label
+                        let right_label = match (*is_current_week, status_label.is_empty()) {
+                            (true, true) => "this week".to_owned(),
+                            (true, false) => format!("this week  {status_label}"),
+                            (false, _) => status_label,
                         };
                         let right_style = if *done || *is_current_week {
                             Style::new().fg(chrome.accent)
