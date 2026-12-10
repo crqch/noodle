@@ -3314,7 +3314,9 @@ impl App {
             })
             .collect();
 
-        let highlight = if self.focus == Focus::Courses {
+        let highlight = if is_searching {
+            chrome.panel()
+        } else if self.focus == Focus::Courses {
             chrome.selection().add_modifier(Modifier::BOLD)
         } else {
             chrome.selection()
