@@ -423,7 +423,7 @@ impl App {
             let result = client
                 .get_user_courses(user_id)
                 .await
-                .map_err(|err| err.to_string());
+                .map_err(|err| err.user_message());
             let _ = tx.send(BgMessage::CoursesLoaded(result));
         });
     }
@@ -445,7 +445,7 @@ impl App {
             let result = client
                 .get_course_contents(course_id)
                 .await
-                .map_err(|err| err.to_string());
+                .map_err(|err| err.user_message());
             let _ = tx.send(BgMessage::SectionsLoaded { course_id, result });
         });
     }
@@ -3029,7 +3029,18 @@ impl App {
         let pos = Position::new(event.column, event.row);
         self.pointer = Some(pos);
 
-        if self.link_picker.is_some() || self.add_local_modal.is_some() {
+        if let Some(picker) = &mut self.link_picker {
+            if matches!(event.kind, MouseEventKind::ScrollUp) {
+                let next = picker.selected.selected().unwrap_or(0).saturating_sub(1);
+                picker.selected.select(Some(next));
+            } else if matches!(event.kind, MouseEventKind::ScrollDown) && !picker.links.is_empty() {
+                let next =
+                    (picker.selected.selected().unwrap_or(0) + 1).min(picker.links.len() - 1);
+                picker.selected.select(Some(next));
+            }
+            return;
+        }
+        if self.add_local_modal.is_some() {
             return;
         }
 
@@ -3142,7 +3153,11 @@ impl App {
         let [main_area, footer_area] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(full);
 
-        let sidebar_width = (main_area.width / 3).clamp(24, 38).min(main_area.width);
+        let sidebar_width = if main_area.width < 52 {
+            (main_area.width / 2).max(16).min(main_area.width)
+        } else {
+            (main_area.width / 3).clamp(24, 38).min(main_area.width)
+        };
         let [sidebar_area, content_outer] =
             Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(0)])
                 .areas(main_area);
@@ -4868,4 +4883,33 @@ pub async fn run(mut app: App) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_with_ellipsis_handles_unicode_and_narrow_widths() {
+        assert_eq!(truncate_with_ellipsis("Hello", 10), "Hello");
+        assert_eq!(
+            truncate_with_ellipsis("Algorytmy i Struktury", 10),
+            "Algorytmy…"
+        );
+        assert_eq!(truncate_with_ellipsis("Zażółć gęślą", 6), "Zażół…");
+        assert_eq!(truncate_with_ellipsis("abc", 1), "…");
+        assert_eq!(truncate_with_ellipsis("abc", 0), "");
+    }
+
+    #[test]
+    fn right_aligned_line_preserves_right_column_on_truncation() {
+        let line = right_aligned_line(
+            vec![Span::raw("A very long lecture title that overflows")],
+            Span::raw("(1.8 MiB)"),
+            25,
+        );
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(rendered.ends_with("(1.8 MiB)"));
+        assert!(rendered.contains('…'));
+    }
 }

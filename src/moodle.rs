@@ -51,6 +51,24 @@ impl fmt::Display for MoodleError {
 
 impl std::error::Error for MoodleError {}
 
+impl MoodleError {
+    pub fn is_invalid_token(&self) -> bool {
+        matches!(
+            self,
+            Self::Api { errorcode, .. }
+                if matches!(errorcode.as_str(), "invalidtoken" | "tokenexpired")
+        )
+    }
+
+    pub fn user_message(&self) -> String {
+        if self.is_invalid_token() {
+            "Session expired — run `noodle auth` to sign in again".to_owned()
+        } else {
+            self.to_string()
+        }
+    }
+}
+
 impl From<reqwest::Error> for MoodleError {
     fn from(value: reqwest::Error) -> Self {
         Self::Http(value)
@@ -1270,6 +1288,12 @@ mod tests {
             check_api_error(&err),
             Err(MoodleError::Api { errorcode, .. }) if errorcode == "invalidtoken"
         ));
+        let invalid = MoodleError::Api {
+            errorcode: "invalidtoken".into(),
+            message: "Invalid token".into(),
+        };
+        assert!(invalid.is_invalid_token());
+        assert!(invalid.user_message().contains("noodle auth"));
     }
 
     #[test]
