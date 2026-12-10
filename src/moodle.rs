@@ -11,6 +11,8 @@ use reqwest::Client;
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
+use crate::model::{Course, Module, ModuleFile, ModuleKind, Section};
+
 const MOBILE_SERVICE: &str = "moodle_mobile_app";
 const USER_AGENT: &str = concat!("noodle/", env!("CARGO_PKG_VERSION"));
 
@@ -76,6 +78,7 @@ struct TokenEndpointResponse {
     errorcode: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct MoodleClient {
     base_url: String,
     wstoken: String,
@@ -133,6 +136,295 @@ impl MoodleClient {
     pub async fn get_site_info(&self) -> Result<SiteInfo, MoodleError> {
         self.call("core_webservice_get_site_info", &[]).await
     }
+
+    #[allow(dead_code)]
+    pub async fn get_user_courses(&self, user_id: u64) -> Result<Vec<Course>, MoodleError> {
+        let uid = user_id.to_string();
+        let raw: Vec<RawCourse> = self
+            .call("core_enrol_get_users_courses", &[("userid", &uid)])
+            .await?;
+        Ok(parse_courses(raw))
+    }
+
+    #[allow(dead_code)]
+    pub async fn get_course_contents(&self, course_id: u64) -> Result<Vec<Section>, MoodleError> {
+        let cid = course_id.to_string();
+        let raw: Vec<RawSection> = self
+            .call("core_course_get_contents", &[("courseid", &cid)])
+            .await?;
+        Ok(parse_sections(raw))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCourse {
+    id: u64,
+    #[serde(default)]
+    shortname: String,
+    #[serde(default)]
+    fullname: String,
+    #[serde(default)]
+    displayname: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    isfavourite: Option<bool>,
+    #[serde(default)]
+    hidden: Option<bool>,
+    #[serde(default)]
+    progress: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSection {
+    id: u64,
+    #[serde(default)]
+    section: Option<u32>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    visible: Option<u8>,
+    #[serde(default)]
+    modules: Vec<RawModule>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawModule {
+    id: u64,
+    #[serde(default)]
+    instance: Option<u64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    modname: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    uservisible: Option<bool>,
+    #[serde(default)]
+    contents: Option<Vec<RawContent>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawContent {
+    #[serde(rename = "type", default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    filepath: Option<String>,
+    #[serde(default)]
+    filesize: Option<u64>,
+    #[serde(default)]
+    fileurl: Option<String>,
+    #[serde(default)]
+    timemodified: Option<i64>,
+    #[serde(default)]
+    mimetype: Option<String>,
+}
+
+fn parse_courses(raw: Vec<RawCourse>) -> Vec<Course> {
+    let mut courses: Vec<Course> = raw
+        .into_iter()
+        .map(|c| {
+            let fullname = c
+                .displayname
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(c.fullname);
+            Course {
+                id: c.id,
+                shortname: decode_html_entities(&c.shortname),
+                fullname: decode_html_entities(&fullname),
+                summary: strip_html(c.summary.as_deref().unwrap_or_default()),
+                is_favourite: c.isfavourite.unwrap_or(false),
+                hidden: c.hidden.unwrap_or(false),
+                progress: c.progress,
+            }
+        })
+        .collect();
+
+    courses.sort_by(|a, b| {
+        b.is_favourite
+            .cmp(&a.is_favourite)
+            .then_with(|| a.fullname.to_lowercase().cmp(&b.fullname.to_lowercase()))
+    });
+    courses
+}
+
+fn parse_sections(raw: Vec<RawSection>) -> Vec<Section> {
+    raw.into_iter()
+        .filter_map(|s| {
+            let summary = strip_html(s.summary.as_deref().unwrap_or_default());
+            let modules: Vec<Module> = s
+                .modules
+                .into_iter()
+                .filter(|m| m.uservisible.unwrap_or(true))
+                .map(parse_module)
+                .collect();
+
+            // Skip hidden/empty placeholder sections.
+            if s.visible == Some(0) && modules.is_empty() {
+                return None;
+            }
+            if modules.is_empty() && summary.is_empty() {
+                return None;
+            }
+
+            let name = decode_html_entities(s.name.trim());
+            let name = if name.is_empty() {
+                format!("Section {}", s.section.unwrap_or(0))
+            } else {
+                name
+            };
+
+            Some(Section {
+                id: s.id,
+                section_num: s.section.unwrap_or(0),
+                name,
+                summary,
+                modules,
+            })
+        })
+        .collect()
+}
+
+fn parse_module(m: RawModule) -> Module {
+    let kind = ModuleKind::from_modname(&m.modname);
+    let mut external_url: Option<String> = None;
+    let mut files = Vec::new();
+
+    for item in m.contents.unwrap_or_default() {
+        let content_type = item.content_type.as_deref().unwrap_or("file");
+        if content_type == "url" {
+            if external_url.is_none() {
+                external_url = item.fileurl.filter(|u| !u.is_empty());
+            }
+            continue;
+        }
+        if content_type == "file"
+            && let Some(filename) = item.filename.filter(|f| !f.is_empty())
+        {
+            files.push(ModuleFile {
+                filename,
+                filepath: item.filepath.unwrap_or_else(|| "/".into()),
+                filesize: item.filesize.unwrap_or(0),
+                fileurl: item.fileurl.unwrap_or_default(),
+                timemodified: item.timemodified,
+                mimetype: item.mimetype,
+            });
+        }
+    }
+
+    let description = m
+        .description
+        .as_deref()
+        .map(strip_html)
+        .filter(|text| !text.is_empty());
+
+    let url = if kind == ModuleKind::Url {
+        external_url.or(m.url)
+    } else {
+        m.url
+    };
+
+    let name = decode_html_entities(m.name.trim());
+    let name = if name.is_empty() && kind == ModuleKind::Label {
+        description
+            .as_deref()
+            .and_then(|d| d.lines().next())
+            .unwrap_or("Note")
+            .to_owned()
+    } else {
+        name
+    };
+
+    Module {
+        id: m.id,
+        instance: m.instance,
+        name,
+        kind,
+        description,
+        url,
+        contents: files,
+        page_content: None,
+    }
+}
+
+#[allow(dead_code)]
+pub fn strip_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                tag_buf.clear();
+            }
+            '>' if in_tag => {
+                in_tag = false;
+                let tag = tag_buf
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                match tag.as_str() {
+                    "br" | "br/" | "/p" | "/div" | "/li" | "/h1" | "/h2" | "/h3" | "/h4"
+                    | "/tr" => {
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                    "li" => {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str("• ");
+                    }
+                    _ => {}
+                }
+            }
+            _ if in_tag => tag_buf.push(ch),
+            _ => out.push(ch),
+        }
+    }
+
+    let decoded = decode_html_entities(&out);
+    let mut cleaned_lines: Vec<String> = Vec::new();
+    let mut prev_blank = false;
+    for line in decoded.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank && !cleaned_lines.is_empty() {
+                cleaned_lines.push(String::new());
+            }
+            prev_blank = true;
+        } else {
+            cleaned_lines.push(trimmed.to_owned());
+            prev_blank = false;
+        }
+    }
+    while cleaned_lines.last().is_some_and(String::is_empty) {
+        cleaned_lines.pop();
+    }
+    cleaned_lines.join("\n")
+}
+
+fn decode_html_entities(input: &str) -> String {
+    input
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#039;", "'")
+        .replace("&apos;", "'")
 }
 
 pub async fn login_with_password(
@@ -438,5 +730,72 @@ mod tests {
             check_api_error(&err),
             Err(MoodleError::Api { errorcode, .. }) if errorcode == "invalidtoken"
         ));
+    }
+
+    #[test]
+    fn parse_courses_sorts_favourites_first_and_decodes_entities() {
+        let raw: Vec<RawCourse> = serde_json::from_value(serde_json::json!([
+            {
+                "id": 2,
+                "shortname": "PF",
+                "fullname": "Functional &amp; Logic Programming",
+                "isfavourite": false
+            },
+            {
+                "id": 1,
+                "shortname": "AiSD",
+                "fullname": "Algorithms",
+                "isfavourite": true
+            }
+        ]))
+        .unwrap();
+        let courses = parse_courses(raw);
+        assert_eq!(courses.len(), 2);
+        assert_eq!(courses[0].id, 1);
+        assert_eq!(courses[1].fullname, "Functional & Logic Programming");
+    }
+
+    #[test]
+    fn parse_sections_extracts_url_and_skips_invisible_modules() {
+        let raw: Vec<RawSection> = serde_json::from_value(serde_json::json!([
+            {
+                "id": 10,
+                "section": 1,
+                "name": "Week 1",
+                "visible": 1,
+                "modules": [
+                    {
+                        "id": 100,
+                        "name": "Docs",
+                        "modname": "url",
+                        "url": "https://moodle.local/mod/url/view.php?id=100",
+                        "uservisible": true,
+                        "contents": [
+                            { "type": "url", "fileurl": "https://rust-lang.org" }
+                        ]
+                    },
+                    {
+                        "id": 101,
+                        "name": "Hidden Quiz",
+                        "modname": "quiz",
+                        "uservisible": false
+                    }
+                ]
+            }
+        ]))
+        .unwrap();
+        let sections = parse_sections(raw);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].modules.len(), 1);
+        assert_eq!(
+            sections[0].modules[0].url.as_deref(),
+            Some("https://rust-lang.org")
+        );
+    }
+
+    #[test]
+    fn strip_html_handles_paragraphs_lists_and_entities() {
+        let html = "<p>Hello &amp; welcome!</p><ul><li>First</li><li>Second</li></ul>";
+        assert_eq!(strip_html(html), "Hello & welcome!\n• First\n• Second");
     }
 }
