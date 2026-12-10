@@ -209,6 +209,7 @@ impl Settings {
         match field {
             Field::DefaultTheme => {
                 config.theme = config.theme.step(delta);
+                config.theme_configured = true;
                 self.persist(config);
                 true
             }

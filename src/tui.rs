@@ -27,7 +27,7 @@ use ratatui_image::{StatefulImage, picker::Picker};
 use tokio::sync::mpsc;
 
 use crate::{
-    appearance::Chrome,
+    appearance::{Chrome, Theme},
     cache::DiskCache,
     config::Config,
     dates::{self, AcademicTerm, CivilDate},
@@ -127,6 +127,11 @@ struct AddLocalModal {
 struct LinkPickerModal {
     links: Vec<TextLink>,
     selected: ListState,
+}
+
+struct ThemePickerModal {
+    selected: ListState,
+    list_area: Rect,
 }
 
 #[derive(Clone)]
@@ -258,6 +263,7 @@ pub struct App {
     filter_active: bool,
     filter_query: String,
     settings: Option<Settings>,
+    theme_picker: Option<ThemePickerModal>,
     add_local_modal: Option<AddLocalModal>,
     link_picker: Option<LinkPickerModal>,
     pending_editor: Option<PathBuf>,
@@ -278,6 +284,8 @@ impl App {
         let mut selected_row = ListState::default();
         selected_row.select(Some(0));
 
+        let theme_picker =
+            (!config.theme_configured).then(|| ThemePickerModal::for_theme(config.theme));
         let mut app = Self {
             site_label: demo.site_name,
             user_label: demo.user_fullname,
@@ -304,6 +312,7 @@ impl App {
             filter_active: false,
             filter_query: String::new(),
             settings: None,
+            theme_picker,
             add_local_modal: None,
             link_picker: None,
             pending_editor: None,
@@ -355,6 +364,8 @@ impl App {
             refreshed_sections: BTreeSet::new(),
         };
 
+        let theme_picker =
+            (!config.theme_configured).then(|| ThemePickerModal::for_theme(config.theme));
         let mut app = Self {
             site_label: session.site_name,
             user_label: session.fullname,
@@ -381,6 +392,7 @@ impl App {
             filter_active: false,
             filter_query: String::new(),
             settings: None,
+            theme_picker,
             add_local_modal: None,
             link_picker: None,
             pending_editor: None,
@@ -1551,6 +1563,11 @@ impl App {
             return;
         }
 
+        if self.theme_picker.is_some() {
+            self.handle_theme_picker_key(key);
+            return;
+        }
+
         if self.link_picker.is_some() {
             self.handle_link_picker_key(key);
             return;
@@ -1778,6 +1795,40 @@ impl App {
             KeyCode::Esc if !self.filter_query.is_empty() => {
                 self.filter_query.clear();
                 self.clamp_selections();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_theme_picker_key(&mut self, key: KeyEvent) {
+        let Some(picker) = &mut self.theme_picker else {
+            return;
+        };
+        let count = Theme::CHOICES.len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                let next = picker.selected.selected().unwrap_or(0).saturating_sub(1);
+                picker.selected.select(Some(next));
+                self.config.theme = Theme::CHOICES[next];
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let next = (picker.selected.selected().unwrap_or(0) + 1).min(count - 1);
+                picker.selected.select(Some(next));
+                self.config.theme = Theme::CHOICES[next];
+            }
+            KeyCode::Enter | KeyCode::Esc => {
+                let chosen = Theme::CHOICES[picker.selected.selected().unwrap_or(0)];
+                self.config.theme = chosen;
+                self.config.theme_configured = true;
+                self.theme_picker = None;
+                if !self.is_demo
+                    && let Err(err) = self.config.save()
+                {
+                    self.status = format!("Theme set to {} (save failed: {err})", chosen.name());
+                } else {
+                    self.status =
+                        format!("Theme set to {} (press t anytime to change)", chosen.name());
+                }
             }
             _ => {}
         }
@@ -3029,6 +3080,41 @@ impl App {
         let pos = Position::new(event.column, event.row);
         self.pointer = Some(pos);
 
+        if let Some(picker) = &mut self.theme_picker {
+            if picker.list_area.contains(pos) {
+                match event.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let idx =
+                            picker.selected.offset() + usize::from(pos.y - picker.list_area.y);
+                        if idx < Theme::CHOICES.len() {
+                            if picker.selected.selected() == Some(idx) {
+                                self.handle_theme_picker_key(KeyEvent::new(
+                                    KeyCode::Enter,
+                                    KeyModifiers::NONE,
+                                ));
+                            } else {
+                                picker.selected.select(Some(idx));
+                                self.config.theme = Theme::CHOICES[idx];
+                            }
+                        }
+                    }
+                    MouseEventKind::ScrollUp => {
+                        self.handle_theme_picker_key(KeyEvent::new(
+                            KeyCode::Up,
+                            KeyModifiers::NONE,
+                        ));
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.handle_theme_picker_key(KeyEvent::new(
+                            KeyCode::Down,
+                            KeyModifiers::NONE,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         if let Some(picker) = &mut self.link_picker {
             if matches!(event.kind, MouseEventKind::ScrollUp) {
                 let next = picker.selected.selected().unwrap_or(0).saturating_sub(1);
@@ -3174,6 +3260,9 @@ impl App {
         }
         if let Some(picker) = &mut self.link_picker {
             render_link_picker_modal(frame, full, picker, chrome);
+        }
+        if let Some(picker) = &mut self.theme_picker {
+            render_theme_picker_modal(frame, full, picker, chrome);
         }
     }
 
@@ -3751,7 +3840,9 @@ impl App {
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect, chrome: Chrome) {
-        let hints = if self.settings.as_ref().is_some_and(Settings::is_editing) {
+        let hints = if self.theme_picker.is_some() {
+            "↑↓ Preview theme   Enter Confirm   Esc Keep current"
+        } else if self.settings.as_ref().is_some_and(Settings::is_editing) {
             "Enter Save   Esc Cancel"
         } else if self.settings.is_some() {
             "↑↓ Select   ←→ Change   Enter Edit   Esc Close"
@@ -4575,6 +4666,89 @@ fn push_bare_url_spans(
     if !text.is_empty() {
         spans.push(Span::styled(text.to_owned(), base_style));
     }
+}
+
+impl ThemePickerModal {
+    fn for_theme(theme: Theme) -> Self {
+        let idx = Theme::CHOICES.iter().position(|c| *c == theme).unwrap_or(0);
+        Self {
+            selected: ListState::default().with_selected(Some(idx)),
+            list_area: Rect::default(),
+        }
+    }
+}
+
+fn render_theme_picker_modal(
+    frame: &mut Frame,
+    area: Rect,
+    picker: &mut ThemePickerModal,
+    chrome: Chrome,
+) {
+    let w = 52.min(area.width.saturating_sub(2)).max(28.min(area.width));
+    let h = ((Theme::CHOICES.len() as u16) + 5)
+        .min(area.height.saturating_sub(2))
+        .max(8.min(area.height));
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, popup);
+
+    let block = Block::bordered()
+        .title(" Choose your theme ")
+        .style(chrome.panel())
+        .border_style(Style::new().fg(chrome.accent));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let [intro_rect, list_rect, help_rect] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    picker.list_area = list_rect;
+
+    frame.render_widget(
+        Paragraph::new("Pick a terminal theme (live preview, change anytime with t):")
+            .style(Style::new().fg(chrome.muted).bg(chrome.panel))
+            .wrap(Wrap { trim: true }),
+        intro_rect,
+    );
+
+    let row_width = usize::from(list_rect.width).saturating_sub(1);
+    let items: Vec<ListItem<'static>> = Theme::CHOICES
+        .iter()
+        .map(|theme| {
+            let preview = theme.chrome();
+            let name_span = Span::styled(theme.name(), Style::new().fg(chrome.text));
+            let swatch_width = 8usize;
+            let name_w = name_span.width();
+            let gap = row_width.saturating_sub(name_w + swatch_width).max(1);
+            let line = Line::from(vec![
+                name_span,
+                Span::raw(" ".repeat(gap)),
+                Span::styled("██", Style::new().fg(preview.canvas)),
+                Span::styled("██", Style::new().fg(preview.panel)),
+                Span::styled("██", Style::new().fg(preview.selected)),
+                Span::styled("██", Style::new().fg(preview.accent)),
+            ]);
+            ListItem::new(line).style(chrome.panel())
+        })
+        .collect();
+
+    let list = List::new(items)
+        .style(chrome.panel())
+        .highlight_style(chrome.selection().add_modifier(Modifier::BOLD));
+    frame.render_stateful_widget(list, list_rect, &mut picker.selected);
+
+    frame.render_widget(
+        Paragraph::new("↑↓ Preview   Enter Confirm")
+            .style(Style::new().fg(chrome.muted).bg(chrome.panel)),
+        help_rect,
+    );
 }
 
 fn render_link_picker_modal(

@@ -13,6 +13,8 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download_dir: Option<String>,
     pub theme: Theme,
+    #[serde(default)]
+    pub theme_configured: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub course_themes: BTreeMap<u64, Theme>,
 }

@@ -14,7 +14,7 @@ It lets you browse courses, weekly sections, PDFs, slides, folders, links, pages
 - **Local study workflow** — Mark individual entries or whole weeks as done (`x`), and attach your own local files (e.g. `.typ` / `.tex` solutions) to any week (`a`) with `Tab` path completion, `$EDITOR` launch (`e`), and automatic/manual companion `.pdf` linking (`Enter` / `p` / `P`).
 - **Forums, announcements & assignments** — Read-only discussion threads, assignment due dates/countdowns, submission & grading status, and downloadable attachments (shown only for courses that have them).
 - **Working hyperlinks** — Hyperlinks inside descriptions, pages, forum posts, and assignments render cleanly as underlined accent text and open via `g` (or a `1`–`9` link picker when multiple links are present).
-- **Customizable appearance** — 6 built-in themes (`Custom`, `Dusk`, `Ocean`, `Forest`, `Catppuccin Mocha`, `Gruvbox Dark`), global or per-course theme overrides, and customizable download directory inside the `t` settings menu.
+- **Customizable appearance** — 10 classic terminal themes (`Catppuccin Mocha`, `Tokyo Night`, `Gruvbox Dark`, `Nord`, `Dracula`, `Rosé Pine`, `Kanagawa`, `One Dark`, `Everforest`, `Solarized Dark`) with a live-preview picker on first open, per-course theme overrides, and a customizable download directory inside the `t` settings menu.
 - **Offline demo & image preview** — Explore the full interface without logging in (`noodle --fake`), or test terminal image rendering with `noodle preview <image>`.
 
 ---
