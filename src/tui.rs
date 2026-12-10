@@ -20,12 +20,16 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
+use tokio::sync::mpsc;
 
 use crate::{
     appearance::Chrome,
+    cache::DiskCache,
     config::Config,
     fake::DemoData,
     model::{Course, Module, ModuleKind, Section, format_bytes},
+    moodle::MoodleClient,
+    session::Session,
     settings::{Settings, SettingsAction},
     state::LocalState,
 };
@@ -63,14 +67,35 @@ enum OutlineRow {
     },
 }
 
+struct LiveSession {
+    client: MoodleClient,
+    user_id: u64,
+    cache: DiskCache,
+    tx: mpsc::UnboundedSender<BgMessage>,
+    rx: mpsc::UnboundedReceiver<BgMessage>,
+    loading_courses_list: bool,
+    loading_sections: BTreeSet<u64>,
+    refreshed_sections: BTreeSet<u64>,
+}
+
+enum BgMessage {
+    CoursesLoaded(Result<Vec<Course>, String>),
+    SectionsLoaded {
+        course_id: u64,
+        result: Result<Vec<Section>, String>,
+    },
+}
+
 pub struct App {
     site_label: String,
     user_label: String,
     is_demo: bool,
+    live: Option<LiveSession>,
     config: Config,
     local_state: LocalState,
     courses: Vec<Course>,
     sections: BTreeMap<u64, Vec<Section>>,
+    show_hidden: bool,
     focus: Focus,
     view: ContentView,
     selected_course: ListState,
@@ -99,10 +124,12 @@ impl App {
             site_label: demo.site_name,
             user_label: demo.user_fullname,
             is_demo: true,
+            live: None,
             config,
             local_state: LocalState::default(),
             courses: demo.courses,
             sections: demo.sections,
+            show_hidden: false,
             focus: Focus::Courses,
             view: ContentView::Outline,
             selected_course,
@@ -119,46 +146,207 @@ impl App {
         }
     }
 
-    pub fn from_empty_session(
-        site_name: String,
-        user_fullname: String,
+    pub fn from_live(
+        session: Session,
         config: Config,
         local_state: LocalState,
-    ) -> Self {
-        Self {
-            site_label: site_name,
-            user_label: user_fullname,
+        cache: DiskCache,
+    ) -> Result<Self, String> {
+        let client = MoodleClient::new(&session.base_url, &session.wstoken)
+            .map_err(|err| err.to_string())?;
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let courses = cache.courses.clone();
+        let sections = cache.sections.clone();
+        let mut selected_course = ListState::default();
+        if !courses.is_empty() {
+            selected_course.select(Some(0));
+        }
+        let mut selected_row = ListState::default();
+        selected_row.select(Some(0));
+
+        let status = if courses.is_empty() {
+            "Loading courses...".into()
+        } else {
+            "Loaded from cache — refreshing...".into()
+        };
+
+        let live = LiveSession {
+            client,
+            user_id: session.user_id,
+            cache,
+            tx,
+            rx,
+            loading_courses_list: false,
+            loading_sections: BTreeSet::new(),
+            refreshed_sections: BTreeSet::new(),
+        };
+
+        let mut app = Self {
+            site_label: session.site_name,
+            user_label: session.fullname,
             is_demo: false,
+            live: Some(live),
             config,
             local_state,
-            courses: Vec::new(),
-            sections: BTreeMap::new(),
+            courses,
+            sections,
+            show_hidden: false,
             focus: Focus::Courses,
             view: ContentView::Outline,
-            selected_course: ListState::default(),
-            selected_row: ListState::default(),
+            selected_course,
+            selected_row,
             collapsed_sections: BTreeSet::new(),
             filter_active: false,
             filter_query: String::new(),
             settings: None,
-            status: "Live course loading lands in Milestone 3 (try `noodle --fake` for demo)"
-                .into(),
+            status,
             courses_area: Rect::default(),
             content_area: Rect::default(),
             pointer: None,
             should_quit: false,
+        };
+        app.clamp_selections();
+        Ok(app)
+    }
+
+    fn start_initial_refresh(&mut self) {
+        self.request_courses_refresh();
+        if let Some(course_id) = self.active_course_id() {
+            self.request_sections_refresh(course_id, false);
         }
+    }
+
+    fn request_courses_refresh(&mut self) {
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        if live.loading_courses_list {
+            return;
+        }
+        live.loading_courses_list = true;
+        let client = live.client.clone();
+        let user_id = live.user_id;
+        let tx = live.tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .get_user_courses(user_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BgMessage::CoursesLoaded(result));
+        });
+    }
+
+    fn request_sections_refresh(&mut self, course_id: u64, force: bool) {
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        if live.loading_sections.contains(&course_id) {
+            return;
+        }
+        if !force && live.refreshed_sections.contains(&course_id) {
+            return;
+        }
+        live.loading_sections.insert(course_id);
+        let client = live.client.clone();
+        let tx = live.tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .get_course_contents(course_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BgMessage::SectionsLoaded { course_id, result });
+        });
+    }
+
+    fn handle_bg_message(&mut self, msg: BgMessage) {
+        match msg {
+            BgMessage::CoursesLoaded(result) => {
+                if let Some(live) = &mut self.live {
+                    live.loading_courses_list = false;
+                }
+                match result {
+                    Ok(courses) => {
+                        let prev_course_id = self.active_course_id();
+                        let count = courses.len();
+                        self.courses = courses.clone();
+                        if let Some(live) = &mut self.live {
+                            live.cache.set_courses(courses);
+                            let _ = live.cache.save();
+                        }
+                        self.restore_course_selection(prev_course_id);
+                        self.status = format!("Synced {count} courses");
+                        if let Some(course_id) = self.active_course_id() {
+                            self.request_sections_refresh(course_id, false);
+                        }
+                    }
+                    Err(err) => {
+                        self.status = format!("Refresh failed: {err}");
+                    }
+                }
+            }
+            BgMessage::SectionsLoaded { course_id, result } => {
+                if let Some(live) = &mut self.live {
+                    live.loading_sections.remove(&course_id);
+                }
+                match result {
+                    Ok(sections) => {
+                        let section_count = sections.len();
+                        self.sections.insert(course_id, sections.clone());
+                        if let Some(live) = &mut self.live {
+                            live.refreshed_sections.insert(course_id);
+                            live.cache.set_sections(course_id, sections);
+                            let _ = live.cache.save();
+                        }
+                        if self.active_course_id() == Some(course_id) {
+                            self.clamp_selections();
+                            self.status = format!("Synced {section_count} sections");
+                        }
+                    }
+                    Err(err) => {
+                        if self.active_course_id() == Some(course_id) {
+                            self.status = format!("Failed to load course: {err}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn restore_course_selection(&mut self, previous_id: Option<u64>) {
+        let filtered = self.filtered_courses();
+        if let Some(prev_id) = previous_id
+            && let Some(pos) = filtered.iter().position(|c| c.id == prev_id)
+        {
+            self.selected_course.select(Some(pos));
+            self.clamp_selections();
+            return;
+        }
+        self.clamp_selections();
+        self.on_course_changed();
+    }
+
+    fn is_loading_active_course(&self) -> bool {
+        let Some(live) = &self.live else {
+            return false;
+        };
+        if live.loading_courses_list && self.courses.is_empty() {
+            return true;
+        }
+        self.active_course_id()
+            .is_some_and(|id| live.loading_sections.contains(&id))
     }
 
     fn filtered_courses(&self) -> Vec<&Course> {
         let query = self.filter_query.trim().to_ascii_lowercase();
-        if query.is_empty() || self.focus != Focus::Courses {
-            return self.courses.iter().collect();
-        }
+        let has_visible = self.courses.iter().any(|c| !c.hidden);
         self.courses
             .iter()
+            .filter(|course| self.show_hidden || !course.hidden || !has_visible)
             .filter(|course| {
-                course.fullname.to_ascii_lowercase().contains(&query)
+                query.is_empty()
+                    || self.focus != Focus::Courses
+                    || course.fullname.to_ascii_lowercase().contains(&query)
                     || course.shortname.to_ascii_lowercase().contains(&query)
             })
             .collect()
@@ -270,6 +458,9 @@ impl App {
         if !self.outline_rows().is_empty() {
             self.selected_row.select(Some(0));
         }
+        if let Some(course_id) = self.active_course_id() {
+            self.request_sections_refresh(course_id, false);
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -332,6 +523,29 @@ impl App {
             }
             KeyCode::Char('t') => {
                 self.settings = Some(Settings::new());
+                return;
+            }
+            KeyCode::Char('r') => {
+                if self.live.is_some() {
+                    self.status = "Refreshing...".into();
+                    self.request_courses_refresh();
+                    if let Some(course_id) = self.active_course_id() {
+                        self.request_sections_refresh(course_id, true);
+                    }
+                } else {
+                    self.status = "Offline demo mode — nothing to refresh".into();
+                }
+                return;
+            }
+            KeyCode::Char('H') => {
+                let prev_id = self.active_course_id();
+                self.show_hidden = !self.show_hidden;
+                self.restore_course_selection(prev_id);
+                self.status = if self.show_hidden {
+                    "Showing hidden courses".into()
+                } else {
+                    "Hiding archived courses".into()
+                };
                 return;
             }
             KeyCode::Char('/') => {
@@ -693,10 +907,11 @@ impl App {
         } else {
             chrome.border
         };
-        let title = if self.is_demo {
-            format!(" Courses ({}) ", self.courses.len())
-        } else {
+        let visible_count = self.filtered_courses().len();
+        let title = if self.courses.is_empty() {
             " Courses ".to_owned()
+        } else {
+            format!(" Courses ({visible_count}) ")
         };
         let block = Block::bordered()
             .title(title)
@@ -832,8 +1047,10 @@ impl App {
 
         let rows = self.outline_rows();
         if rows.is_empty() {
-            let msg = if self.courses.is_empty() {
-                "Sign in or run `noodle --fake` to preview the TUI."
+            let msg = if self.is_loading_active_course() {
+                "Loading from Moodle..."
+            } else if self.courses.is_empty() {
+                "No enrolled courses found."
             } else {
                 "No sections or matching items in this course."
             };
@@ -956,9 +1173,9 @@ impl App {
         } else if matches!(self.view, ContentView::Detail { .. }) {
             "↑↓ Scroll/Select   Enter Open   d Download   x Done   Esc/← Back   t Settings   q Quit"
         } else if self.focus == Focus::Content {
-            "↑↓ Move   Enter Open   Space Fold   x Done   z/Z Fold all   / Filter   ← Courses   t Settings   q Quit"
+            "↑↓ Move   Enter Open   Space Fold   x Done   r Refresh   / Filter   ← Courses   t Settings   q Quit"
         } else {
-            "↑↓ Move   →/Enter Course   / Filter   t Settings   q Quit"
+            "↑↓ Move   →/Enter Course   r Refresh   H Hidden   / Filter   t Settings   q Quit"
         };
 
         let left = format!(" {} ({})", self.site_label, self.user_label);
@@ -1229,6 +1446,7 @@ pub async fn run(mut app: App) -> Result<(), String> {
 
     let mut guard = TerminalGuard::enter().map_err(|err| err.to_string())?;
     let mut events = EventStream::new();
+    app.start_initial_refresh();
 
     loop {
         guard
@@ -1240,14 +1458,33 @@ pub async fn run(mut app: App) -> Result<(), String> {
             break;
         }
 
-        let Some(next_event) = events.next().await else {
-            break;
-        };
-        match next_event.map_err(|err| err.to_string())? {
-            Event::Key(key) => app.handle_key(key),
-            Event::Mouse(mouse) => app.handle_mouse(mouse),
-            Event::Resize(..) => {}
-            _ => {}
+        if let Some(live) = &mut app.live {
+            tokio::select! {
+                maybe_event = events.next() => {
+                    let Some(next_event) = maybe_event else { break; };
+                    match next_event.map_err(|err| err.to_string())? {
+                        Event::Key(key) => app.handle_key(key),
+                        Event::Mouse(mouse) => app.handle_mouse(mouse),
+                        Event::Resize(..) => {}
+                        _ => {}
+                    }
+                }
+                maybe_bg = live.rx.recv() => {
+                    if let Some(msg) = maybe_bg {
+                        app.handle_bg_message(msg);
+                    }
+                }
+            }
+        } else {
+            let Some(next_event) = events.next().await else {
+                break;
+            };
+            match next_event.map_err(|err| err.to_string())? {
+                Event::Key(key) => app.handle_key(key),
+                Event::Mouse(mouse) => app.handle_mouse(mouse),
+                Event::Resize(..) => {}
+                _ => {}
+            }
         }
     }
 

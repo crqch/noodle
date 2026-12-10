@@ -34,7 +34,6 @@ impl DiskCache {
         }
     }
 
-    #[allow(dead_code)]
     pub fn load(base_url: &str, user_id: u64) -> Self {
         let Some(path) = cache_path() else {
             return Self::empty(base_url, user_id);
@@ -52,7 +51,6 @@ impl DiskCache {
         }
     }
 
-    #[allow(dead_code)]
     pub fn save(&self) -> io::Result<()> {
         let path = cache_path().ok_or_else(|| io::Error::other("Set XDG_CACHE_HOME or HOME"))?;
         self.save_to(&path)
@@ -64,13 +62,11 @@ impl DiskCache {
         paths::write_atomic(path, &bytes, false)
     }
 
-    #[allow(dead_code)]
     pub fn set_courses(&mut self, courses: Vec<Course>) {
         self.courses = courses;
         self.touch();
     }
 
-    #[allow(dead_code)]
     pub fn set_sections(&mut self, course_id: u64, sections: Vec<Section>) {
         self.sections.insert(course_id, sections);
         self.touch();

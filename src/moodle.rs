@@ -137,7 +137,6 @@ impl MoodleClient {
         self.call("core_webservice_get_site_info", &[]).await
     }
 
-    #[allow(dead_code)]
     pub async fn get_user_courses(&self, user_id: u64) -> Result<Vec<Course>, MoodleError> {
         let uid = user_id.to_string();
         let raw: Vec<RawCourse> = self
@@ -146,7 +145,6 @@ impl MoodleClient {
         Ok(parse_courses(raw))
     }
 
-    #[allow(dead_code)]
     pub async fn get_course_contents(&self, course_id: u64) -> Result<Vec<Section>, MoodleError> {
         let cid = course_id.to_string();
         let raw: Vec<RawSection> = self
@@ -354,7 +352,6 @@ fn parse_module(m: RawModule) -> Module {
     }
 }
 
-#[allow(dead_code)]
 pub fn strip_html(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;

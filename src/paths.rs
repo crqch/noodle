@@ -18,7 +18,6 @@ pub fn session_path() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("session.json"))
 }
 
-#[allow(dead_code)]
 pub fn cache_dir() -> Option<PathBuf> {
     xdg_dir("XDG_CACHE_HOME", ".cache").map(|dir| dir.join(APP_NAME))
 }

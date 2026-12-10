@@ -88,12 +88,10 @@ async fn run_tui(fake: bool) -> Result<(), String> {
     } else {
         let local_state = state::LocalState::load().map_err(|err| err.to_string())?;
         match Session::load().map_err(|err| err.to_string())? {
-            Some(session) => tui::App::from_empty_session(
-                session.site_name,
-                session.fullname,
-                config,
-                local_state,
-            ),
+            Some(session) => {
+                let disk_cache = cache::DiskCache::load(&session.base_url, session.user_id);
+                tui::App::from_live(session, config, local_state, disk_cache)?
+            }
             None => {
                 return Err(
                     "not signed in — run `noodle auth <moodle-url>` or try `noodle --fake`".into(),
