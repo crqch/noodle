@@ -106,6 +106,47 @@ pub struct Module {
     pub page_content: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ForumDiscussion {
+    pub id: u64,
+    pub subject: String,
+    pub author: String,
+    pub modified: i64,
+    pub num_replies: u32,
+    pub pinned: bool,
+    pub message: String,
+    #[serde(default)]
+    pub attachments: Vec<ModuleFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ForumPost {
+    pub id: u64,
+    pub subject: String,
+    pub author: String,
+    pub created: i64,
+    pub message: String,
+    #[serde(default)]
+    pub attachments: Vec<ModuleFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AssignmentDetails {
+    pub id: u64,
+    pub cmid: u64,
+    pub name: String,
+    pub intro: String,
+    pub due_date: Option<i64>,
+    pub cutoff_date: Option<i64>,
+    pub submission_status: Option<String>,
+    pub grading_status: Option<String>,
+    pub grade: Option<String>,
+    #[serde(default)]
+    pub intro_attachments: Vec<ModuleFile>,
+    #[serde(default)]
+    pub submission_files: Vec<ModuleFile>,
+}
+
 impl Module {
     pub fn badge(&self) -> &str {
         if self.kind == ModuleKind::Resource

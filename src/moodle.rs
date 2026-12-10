@@ -15,7 +15,9 @@ use reqwest::Client;
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
-use crate::model::{Course, Module, ModuleFile, ModuleKind, Section};
+use crate::model::{
+    AssignmentDetails, Course, ForumDiscussion, ForumPost, Module, ModuleFile, ModuleKind, Section,
+};
 
 const MOBILE_SERVICE: &str = "moodle_mobile_app";
 const USER_AGENT: &str = concat!("noodle/", env!("CARGO_PKG_VERSION"));
@@ -216,6 +218,76 @@ impl MoodleClient {
         }
         Ok(pages)
     }
+
+    pub async fn get_forum_discussions(
+        &self,
+        forum_id: u64,
+    ) -> Result<Vec<ForumDiscussion>, MoodleError> {
+        let fid = forum_id.to_string();
+        let raw: ForumDiscussionsResponse = match self
+            .call("mod_forum_get_forum_discussions", &[("forumid", &fid)])
+            .await
+        {
+            Ok(resp) => resp,
+            Err(_) => {
+                self.call(
+                    "mod_forum_get_forum_discussions_paginated",
+                    &[("forumid", &fid)],
+                )
+                .await?
+            }
+        };
+        Ok(parse_forum_discussions(raw.discussions))
+    }
+
+    pub async fn get_discussion_posts(
+        &self,
+        discussion_id: u64,
+    ) -> Result<Vec<ForumPost>, MoodleError> {
+        let did = discussion_id.to_string();
+        let raw: ForumPostsResponse = match self
+            .call("mod_forum_get_discussion_posts", &[("discussionid", &did)])
+            .await
+        {
+            Ok(resp) => resp,
+            Err(_) => {
+                self.call(
+                    "mod_forum_get_forum_discussion_posts",
+                    &[("discussionid", &did)],
+                )
+                .await?
+            }
+        };
+        Ok(parse_forum_posts(raw.posts))
+    }
+
+    pub async fn get_assignment_details(
+        &self,
+        course_id: u64,
+        cmid: u64,
+        instance_id: Option<u64>,
+    ) -> Result<AssignmentDetails, MoodleError> {
+        let cid = course_id.to_string();
+        let resp: AssignCoursesResponse = self
+            .call("mod_assign_get_assignments", &[("courseids[0]", &cid)])
+            .await?;
+
+        let raw_assign = resp
+            .courses
+            .into_iter()
+            .flat_map(|c| c.assignments)
+            .find(|a| a.cmid == cmid || instance_id.is_some_and(|inst| a.id == inst))
+            .ok_or_else(|| MoodleError::Decode("assignment not found in Moodle response".into()))?;
+
+        let assign_id = raw_assign.id;
+        let aid = assign_id.to_string();
+        let status: Option<AssignStatusResponse> = self
+            .call("mod_assign_get_submission_status", &[("assignid", &aid)])
+            .await
+            .ok();
+
+        Ok(parse_assignment_details(raw_assign, status))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,6 +301,279 @@ struct RawPage {
     coursemodule: u64,
     #[serde(default)]
     content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ForumDiscussionsResponse {
+    #[serde(default)]
+    discussions: Vec<RawDiscussion>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDiscussion {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    discussion: Option<u64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    userfullname: Option<String>,
+    #[serde(default)]
+    timemodified: Option<i64>,
+    #[serde(default)]
+    created: Option<i64>,
+    #[serde(default)]
+    numreplies: Option<serde_json::Value>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    attachments: Option<Vec<RawAttachment>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ForumPostsResponse {
+    #[serde(default)]
+    posts: Vec<RawPost>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPost {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    author: Option<RawAuthor>,
+    #[serde(default)]
+    userfullname: Option<String>,
+    #[serde(default)]
+    timecreated: Option<i64>,
+    #[serde(default)]
+    created: Option<i64>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    attachments: Option<Vec<RawAttachment>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAuthor {
+    #[serde(default)]
+    fullname: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAttachment {
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    filepath: Option<String>,
+    #[serde(default)]
+    filesize: Option<u64>,
+    #[serde(default)]
+    fileurl: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    timemodified: Option<i64>,
+    #[serde(default)]
+    mimetype: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssignCoursesResponse {
+    #[serde(default)]
+    courses: Vec<RawAssignCourse>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAssignCourse {
+    #[serde(default)]
+    assignments: Vec<RawAssignment>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAssignment {
+    id: u64,
+    #[serde(default)]
+    cmid: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    intro: Option<String>,
+    #[serde(default)]
+    duedate: Option<i64>,
+    #[serde(default)]
+    cutoffdate: Option<i64>,
+    #[serde(default)]
+    introattachments: Option<Vec<RawAttachment>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssignStatusResponse {
+    #[serde(default)]
+    lastattempt: Option<RawLastAttempt>,
+    #[serde(default)]
+    feedback: Option<RawAssignFeedback>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawLastAttempt {
+    #[serde(default)]
+    submission: Option<RawSubmission>,
+    #[serde(default)]
+    gradingstatus: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSubmission {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    plugins: Option<Vec<RawSubmissionPlugin>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSubmissionPlugin {
+    #[serde(default)]
+    fileareas: Option<Vec<RawFileArea>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFileArea {
+    #[serde(default)]
+    files: Option<Vec<RawAttachment>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAssignFeedback {
+    #[serde(default)]
+    gradefordisplay: Option<String>,
+}
+
+fn parse_attachments(raw: Option<Vec<RawAttachment>>) -> Vec<ModuleFile> {
+    raw.unwrap_or_default()
+        .into_iter()
+        .filter(|a| !a.filename.is_empty())
+        .map(|a| ModuleFile {
+            filename: a.filename,
+            filepath: a.filepath.unwrap_or_else(|| "/".into()),
+            filesize: a.filesize.unwrap_or(0),
+            fileurl: a.fileurl.or(a.url).unwrap_or_default(),
+            timemodified: a.timemodified,
+            mimetype: a.mimetype,
+        })
+        .collect()
+}
+
+fn parse_forum_discussions(raw: Vec<RawDiscussion>) -> Vec<ForumDiscussion> {
+    let mut discussions: Vec<ForumDiscussion> = raw
+        .into_iter()
+        .map(|d| {
+            let num_replies = match d.numreplies {
+                Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0) as u32,
+                Some(serde_json::Value::String(s)) => s.parse().unwrap_or(0),
+                _ => 0,
+            };
+            let subject = d.subject.filter(|s| !s.trim().is_empty()).unwrap_or(d.name);
+            ForumDiscussion {
+                id: d.discussion.unwrap_or(d.id),
+                subject: decode_html_entities(subject.trim()),
+                author: d
+                    .userfullname
+                    .map(|a| decode_html_entities(a.trim()))
+                    .unwrap_or_else(|| "Unknown".into()),
+                modified: d.timemodified.or(d.created).unwrap_or(0),
+                num_replies,
+                pinned: d.pinned.unwrap_or(false),
+                message: strip_html(d.message.as_deref().unwrap_or_default()),
+                attachments: parse_attachments(d.attachments),
+            }
+        })
+        .collect();
+    discussions.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.modified.cmp(&a.modified))
+    });
+    discussions
+}
+
+fn parse_forum_posts(raw: Vec<RawPost>) -> Vec<ForumPost> {
+    let mut posts: Vec<ForumPost> = raw
+        .into_iter()
+        .map(|p| {
+            let author = p
+                .author
+                .and_then(|a| a.fullname)
+                .or(p.userfullname)
+                .map(|a| decode_html_entities(a.trim()))
+                .unwrap_or_else(|| "Unknown".into());
+            ForumPost {
+                id: p.id,
+                subject: decode_html_entities(p.subject.trim()),
+                author,
+                created: p.timecreated.or(p.created).unwrap_or(0),
+                message: strip_html(p.message.as_deref().unwrap_or_default()),
+                attachments: parse_attachments(p.attachments),
+            }
+        })
+        .collect();
+    posts.sort_by_key(|p| p.created);
+    posts
+}
+
+fn parse_assignment_details(
+    assign: RawAssignment,
+    status: Option<AssignStatusResponse>,
+) -> AssignmentDetails {
+    let due_date = assign.duedate.filter(|d| *d > 0);
+    let cutoff_date = assign.cutoffdate.filter(|d| *d > 0);
+    let intro_attachments = parse_attachments(assign.introattachments);
+
+    let mut submission_status = None;
+    let mut grading_status = None;
+    let mut grade = None;
+    let mut submission_files = Vec::new();
+
+    if let Some(st) = status {
+        if let Some(last) = st.lastattempt {
+            grading_status = last.gradingstatus.filter(|s| !s.is_empty());
+            if let Some(sub) = last.submission {
+                submission_status = sub.status.filter(|s| !s.is_empty());
+                for plugin in sub.plugins.unwrap_or_default() {
+                    for area in plugin.fileareas.unwrap_or_default() {
+                        submission_files.extend(parse_attachments(area.files));
+                    }
+                }
+            }
+        }
+        if let Some(fb) = st.feedback {
+            grade = fb
+                .gradefordisplay
+                .map(|g| strip_html(&g))
+                .filter(|g| !g.is_empty());
+        }
+    }
+
+    AssignmentDetails {
+        id: assign.id,
+        cmid: assign.cmid,
+        name: decode_html_entities(assign.name.trim()),
+        intro: strip_html(assign.intro.as_deref().unwrap_or_default()),
+        due_date,
+        cutoff_date,
+        submission_status,
+        grading_status,
+        grade,
+        intro_attachments,
+        submission_files,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -880,5 +1225,72 @@ mod tests {
     fn strip_html_handles_paragraphs_lists_and_entities() {
         let html = "<p>Hello &amp; welcome!</p><ul><li>First</li><li>Second</li></ul>";
         assert_eq!(strip_html(html), "Hello & welcome!\n• First\n• Second");
+    }
+
+    #[test]
+    fn parse_forum_discussions_orders_pinned_then_recent() {
+        let raw: Vec<RawDiscussion> = serde_json::from_value(serde_json::json!([
+            {
+                "id": 1,
+                "discussion": 10,
+                "name": "Regular post",
+                "userfullname": "Prof. A",
+                "timemodified": 200,
+                "numreplies": "3",
+                "pinned": false,
+                "message": "<p>Body</p>"
+            },
+            {
+                "id": 2,
+                "discussion": 11,
+                "name": "Pinned announcement",
+                "userfullname": "Prof. B",
+                "timemodified": 100,
+                "numreplies": 0,
+                "pinned": true,
+                "message": "<p>Important</p>"
+            }
+        ]))
+        .unwrap();
+        let parsed = parse_forum_discussions(raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, 11);
+        assert!(parsed[0].pinned);
+        assert_eq!(parsed[1].num_replies, 3);
+    }
+
+    #[test]
+    fn parse_assignment_details_extracts_status_and_files() {
+        let raw: RawAssignment = serde_json::from_value(serde_json::json!({
+            "id": 55,
+            "cmid": 10122,
+            "name": "Lab 2",
+            "intro": "<p>Solve in O(n log n).</p>",
+            "duedate": 1765670340,
+            "introattachments": [
+                { "filename": "spec.pdf", "filesize": 1200, "fileurl": "https://moodle/spec.pdf" }
+            ]
+        }))
+        .unwrap();
+        let status: AssignStatusResponse = serde_json::from_value(serde_json::json!({
+            "lastattempt": {
+                "gradingstatus": "graded",
+                "submission": {
+                    "status": "submitted",
+                    "plugins": [{
+                        "fileareas": [{
+                            "files": [{ "filename": "sol.rs", "filesize": 500, "fileurl": "https://moodle/sol.rs" }]
+                        }]
+                    }]
+                }
+            },
+            "feedback": { "gradefordisplay": "<b>10 / 10</b>" }
+        }))
+        .unwrap();
+        let details = parse_assignment_details(raw, Some(status));
+        assert_eq!(details.submission_status.as_deref(), Some("submitted"));
+        assert_eq!(details.grade.as_deref(), Some("10 / 10"));
+        assert_eq!(details.intro_attachments.len(), 1);
+        assert_eq!(details.submission_files.len(), 1);
     }
 }

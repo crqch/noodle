@@ -1,12 +1,17 @@
 use std::collections::BTreeMap;
 
-use crate::model::{Course, Module, ModuleFile, ModuleKind, Section};
+use crate::model::{
+    AssignmentDetails, Course, ForumDiscussion, ForumPost, Module, ModuleFile, ModuleKind, Section,
+};
 
 pub struct DemoData {
     pub site_name: String,
     pub user_fullname: String,
     pub courses: Vec<Course>,
     pub sections: BTreeMap<u64, Vec<Section>>,
+    pub forum_discussions: BTreeMap<u64, Vec<ForumDiscussion>>,
+    pub discussion_posts: BTreeMap<u64, Vec<ForumPost>>,
+    pub assignments: BTreeMap<u64, AssignmentDetails>,
 }
 
 pub fn demo_data() -> DemoData {
@@ -385,10 +390,153 @@ pub fn demo_data() -> DemoData {
         }],
     );
 
+    let mut forum_discussions = BTreeMap::new();
+    forum_discussions.insert(
+        10101,
+        vec![
+            ForumDiscussion {
+                id: 9001,
+                subject: "Lab 6 deadline extended to Sunday 23:59".into(),
+                author: "Prof. Jan Kowalski".into(),
+                modified: 1_796_740_000,
+                num_replies: 1,
+                pinned: true,
+                message: "Due to the university server maintenance on Friday evening, Lab 6 submissions are extended to Sunday 23:59.".into(),
+                attachments: vec![],
+            },
+            ForumDiscussion {
+                id: 9002,
+                subject: "Midterm grades published".into(),
+                author: "Prof. Jan Kowalski".into(),
+                modified: 1_796_120_000,
+                num_replies: 0,
+                pinned: false,
+                message: "Midterm results are now available in the gradebook. Review session is Thursday 14:00 in room 141.".into(),
+                attachments: vec![],
+            },
+        ],
+    );
+    forum_discussions.insert(
+        10201,
+        vec![ForumDiscussion {
+            id: 9003,
+            subject: "Shell lab test harness updated".into(),
+            author: "Dr. Anna Nowak".into(),
+            modified: 1_796_820_000,
+            num_replies: 0,
+            pinned: true,
+            message: "Please pull the latest `main` branch of the test harness to pick up the SIGCHLD race fix.".into(),
+            attachments: vec![],
+        }],
+    );
+
+    let mut discussion_posts = BTreeMap::new();
+    discussion_posts.insert(
+        9001,
+        vec![
+            ForumPost {
+                id: 9101,
+                subject: "Lab 6 deadline extended to Sunday 23:59".into(),
+                author: "Prof. Jan Kowalski".into(),
+                created: 1_796_740_000,
+                message: "Due to the university server maintenance on Friday evening, Lab 6 submissions are extended to Sunday 23:59.\n\nNo late penalty will be applied for weekend uploads.".into(),
+                attachments: vec![],
+            },
+            ForumPost {
+                id: 9102,
+                subject: "Re: Lab 6 deadline extended to Sunday 23:59".into(),
+                author: "Teaching Assistant".into(),
+                created: 1_796_746_400,
+                message: "Extra office hours will also be held on Saturday 11:00–13:00 on Discord.".into(),
+                attachments: vec![],
+            },
+        ],
+    );
+    discussion_posts.insert(
+        9002,
+        vec![ForumPost {
+            id: 9103,
+            subject: "Midterm grades published".into(),
+            author: "Prof. Jan Kowalski".into(),
+            created: 1_796_120_000,
+            message: "Midterm results are now available in the gradebook. Review session is Thursday 14:00 in room 141.".into(),
+            attachments: vec![],
+        }],
+    );
+    discussion_posts.insert(
+        9003,
+        vec![ForumPost {
+            id: 9104,
+            subject: "Shell lab test harness updated".into(),
+            author: "Dr. Anna Nowak".into(),
+            created: 1_796_820_000,
+            message: "Please pull the latest `main` branch of the test harness to pick up the SIGCHLD race fix.".into(),
+            attachments: vec![],
+        }],
+    );
+
+    let mut assignments = BTreeMap::new();
+    assignments.insert(
+        10122,
+        AssignmentDetails {
+            id: 21,
+            cmid: 10122,
+            name: "Lab 2 — Weighted Interval Scheduling".into(),
+            intro: "Implement an O(n log n) solver in C++ or Rust.\n\n• Read N intervals (start, end, weight) from stdin.\n• Output the maximum achievable total weight.\n• Submit a single source file before the deadline.".into(),
+            due_date: Some(1_797_202_740),
+            cutoff_date: None,
+            submission_status: Some("submitted".into()),
+            grading_status: Some("graded".into()),
+            grade: Some("10.0 / 10.0".into()),
+            intro_attachments: vec![ModuleFile {
+                filename: "lab02_spec.pdf".into(),
+                filepath: "/".into(),
+                filesize: 245_000,
+                fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10122/lab02_spec.pdf".into(),
+                timemodified: Some(1_760_600_500),
+                mimetype: Some("application/pdf".into()),
+            }],
+            submission_files: vec![ModuleFile {
+                filename: "weighted_intervals.rs".into(),
+                filepath: "/".into(),
+                filesize: 3_420,
+                fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10122/weighted_intervals.rs".into(),
+                timemodified: Some(1_760_680_000),
+                mimetype: Some("text/plain".into()),
+            }],
+        },
+    );
+    assignments.insert(
+        10212,
+        AssignmentDetails {
+            id: 33,
+            cmid: 10212,
+            name: "Project — Mini POSIX Shell".into(),
+            intro: "Build a job-control shell supporting pipelines, redirection, Ctrl-C/Ctrl-Z, and fg/bg builtins.".into(),
+            due_date: Some(1_797_807_540),
+            cutoff_date: None,
+            submission_status: Some("new".into()),
+            grading_status: Some("notgraded".into()),
+            grade: None,
+            intro_attachments: vec![ModuleFile {
+                filename: "shell_starter.tar.gz".into(),
+                filepath: "/".into(),
+                filesize: 64_512,
+                fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10212/shell_starter.tar.gz".into(),
+                timemodified: Some(1_761_100_000),
+                mimetype: Some("application/gzip".into()),
+            }],
+            submission_files: vec![],
+        },
+    );
+
     DemoData {
         site_name: "SKOS Demo Moodle".into(),
         user_fullname: "Demo Student".into(),
         courses,
         sections,
+        forum_discussions,
+        discussion_posts,
+        assignments,
     }
 }

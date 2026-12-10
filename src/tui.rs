@@ -33,7 +33,10 @@ use crate::{
     dates::{self, CivilDate},
     downloads,
     fake::DemoData,
-    model::{Course, Module, ModuleFile, ModuleKind, Section, format_bytes},
+    model::{
+        AssignmentDetails, Course, ForumDiscussion, ForumPost, Module, ModuleFile, ModuleKind,
+        Section, format_bytes,
+    },
     moodle::{self, MoodleClient},
     paths, preview,
     session::Session,
@@ -75,6 +78,30 @@ enum ContentView {
         path: PathBuf,
         content: String,
         scroll: u16,
+    },
+    ForumDiscussions {
+        section_id: u64,
+        section_name: String,
+        module: Module,
+        selected: ListState,
+        loading: bool,
+    },
+    ForumThread {
+        section_id: u64,
+        section_name: String,
+        module: Module,
+        discussion: ForumDiscussion,
+        scroll: u16,
+        selected_attachment: usize,
+        loading: bool,
+    },
+    AssignmentView {
+        section_id: u64,
+        section_name: String,
+        module: Module,
+        scroll: u16,
+        selected_file: usize,
+        loading: bool,
     },
 }
 
@@ -173,6 +200,18 @@ enum BgMessage {
         failed: usize,
         label: String,
     },
+    ForumDiscussionsLoaded {
+        module_id: u64,
+        result: Result<Vec<ForumDiscussion>, String>,
+    },
+    ForumPostsLoaded {
+        discussion_id: u64,
+        result: Result<Vec<ForumPost>, String>,
+    },
+    AssignmentLoaded {
+        module_id: u64,
+        result: Result<AssignmentDetails, String>,
+    },
 }
 
 pub struct App {
@@ -185,6 +224,9 @@ pub struct App {
     local_state: LocalState,
     courses: Vec<Course>,
     sections: BTreeMap<u64, Vec<Section>>,
+    forum_discussions: BTreeMap<u64, Vec<ForumDiscussion>>,
+    discussion_posts: BTreeMap<u64, Vec<ForumPost>>,
+    assignments: BTreeMap<u64, AssignmentDetails>,
     show_hidden: bool,
     focus: Focus,
     view: ContentView,
@@ -223,6 +265,9 @@ impl App {
             local_state: LocalState::default(),
             courses: demo.courses,
             sections: demo.sections,
+            forum_discussions: demo.forum_discussions,
+            discussion_posts: demo.discussion_posts,
+            assignments: demo.assignments,
             show_hidden: false,
             focus: Focus::Courses,
             view: ContentView::Outline,
@@ -291,6 +336,9 @@ impl App {
             local_state,
             courses,
             sections,
+            forum_discussions: BTreeMap::new(),
+            discussion_posts: BTreeMap::new(),
+            assignments: BTreeMap::new(),
             show_hidden: false,
             focus: Focus::Courses,
             view: ContentView::Outline,
@@ -527,7 +575,149 @@ impl App {
                         format!("Downloaded {succeeded} files, {failed} failed ({label})");
                 }
             }
+            BgMessage::ForumDiscussionsLoaded { module_id, result } => match result {
+                Ok(discussions) => {
+                    let count = discussions.len();
+                    self.forum_discussions.insert(module_id, discussions);
+                    if let ContentView::ForumDiscussions {
+                        module,
+                        selected,
+                        loading,
+                        ..
+                    } = &mut self.view
+                        && module.id == module_id
+                    {
+                        *loading = false;
+                        if count > 0 && selected.selected().is_none() {
+                            selected.select(Some(0));
+                        }
+                    }
+                    self.status = format!("Loaded {count} discussions");
+                }
+                Err(err) => {
+                    if let ContentView::ForumDiscussions {
+                        module, loading, ..
+                    } = &mut self.view
+                        && module.id == module_id
+                    {
+                        *loading = false;
+                    }
+                    self.status = format!("Failed to load forum: {err}");
+                }
+            },
+            BgMessage::ForumPostsLoaded {
+                discussion_id,
+                result,
+            } => match result {
+                Ok(posts) => {
+                    let count = posts.len();
+                    self.discussion_posts.insert(discussion_id, posts);
+                    if let ContentView::ForumThread {
+                        discussion,
+                        loading,
+                        ..
+                    } = &mut self.view
+                        && discussion.id == discussion_id
+                    {
+                        *loading = false;
+                    }
+                    self.status = format!("Loaded {count} posts");
+                }
+                Err(err) => {
+                    if let ContentView::ForumThread {
+                        discussion,
+                        loading,
+                        ..
+                    } = &mut self.view
+                        && discussion.id == discussion_id
+                    {
+                        *loading = false;
+                    }
+                    self.status = format!("Failed to load thread: {err}");
+                }
+            },
+            BgMessage::AssignmentLoaded { module_id, result } => match result {
+                Ok(details) => {
+                    self.assignments.insert(module_id, details);
+                    if let ContentView::AssignmentView {
+                        module, loading, ..
+                    } = &mut self.view
+                        && module.id == module_id
+                    {
+                        *loading = false;
+                    }
+                    self.status = "Loaded assignment details".into();
+                }
+                Err(err) => {
+                    if let ContentView::AssignmentView {
+                        module, loading, ..
+                    } = &mut self.view
+                        && module.id == module_id
+                    {
+                        *loading = false;
+                    }
+                    self.status = format!("Failed to load assignment: {err}");
+                }
+            },
         }
+    }
+
+    fn request_forum_discussions(&mut self, module: &Module) {
+        let Some(live) = &self.live else {
+            return;
+        };
+        let Some(forum_id) = module.instance else {
+            self.status = "Forum instance ID unavailable".into();
+            return;
+        };
+        let client = live.client.clone();
+        let tx = live.tx.clone();
+        let module_id = module.id;
+        self.status = format!("Loading `{}`...", module.name);
+        tokio::spawn(async move {
+            let result = client
+                .get_forum_discussions(forum_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BgMessage::ForumDiscussionsLoaded { module_id, result });
+        });
+    }
+
+    fn request_discussion_posts(&mut self, discussion_id: u64, subject: &str) {
+        let Some(live) = &self.live else {
+            return;
+        };
+        let client = live.client.clone();
+        let tx = live.tx.clone();
+        self.status = format!("Loading thread `{subject}`...");
+        tokio::spawn(async move {
+            let result = client
+                .get_discussion_posts(discussion_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BgMessage::ForumPostsLoaded {
+                discussion_id,
+                result,
+            });
+        });
+    }
+
+    fn request_assignment_details(&mut self, course_id: u64, module: &Module) {
+        let Some(live) = &self.live else {
+            return;
+        };
+        let client = live.client.clone();
+        let tx = live.tx.clone();
+        let module_id = module.id;
+        let instance = module.instance;
+        self.status = format!("Loading `{}`...", module.name);
+        tokio::spawn(async move {
+            let result = client
+                .get_assignment_details(course_id, module_id, instance)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BgMessage::AssignmentLoaded { module_id, result });
+        });
     }
 
     fn request_page_load(&mut self, course_id: u64, module: &Module) {
@@ -1559,6 +1749,327 @@ impl App {
             return;
         }
 
+        if matches!(self.view, ContentView::ForumDiscussions { .. }) {
+            let (module_id, url, selected_disc) = match &mut self.view {
+                ContentView::ForumDiscussions {
+                    module, selected, ..
+                } => {
+                    let discussions = self
+                        .forum_discussions
+                        .get(&module.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                            self.view = ContentView::Outline;
+                            return;
+                        }
+                        KeyCode::Up | KeyCode::Char('k') if !discussions.is_empty() => {
+                            let next = selected.selected().unwrap_or(0).saturating_sub(1);
+                            selected.select(Some(next));
+                            return;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') if !discussions.is_empty() => {
+                            let next =
+                                (selected.selected().unwrap_or(0) + 1).min(discussions.len() - 1);
+                            selected.select(Some(next));
+                            return;
+                        }
+                        _ => (
+                            module.id,
+                            module.url.clone(),
+                            selected
+                                .selected()
+                                .and_then(|idx| discussions.get(idx))
+                                .cloned(),
+                        ),
+                    }
+                }
+                _ => return,
+            };
+
+            match key.code {
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(disc) = selected_disc {
+                        let (section_id, section_name, module) = match &self.view {
+                            ContentView::ForumDiscussions {
+                                section_id,
+                                section_name,
+                                module,
+                                ..
+                            } => (*section_id, section_name.clone(), module.clone()),
+                            _ => return,
+                        };
+                        let has_cached = self.discussion_posts.contains_key(&disc.id);
+                        let loading = !has_cached && self.live.is_some();
+                        let disc_id = disc.id;
+                        let subject = disc.subject.clone();
+                        self.view = ContentView::ForumThread {
+                            section_id,
+                            section_name,
+                            module,
+                            discussion: disc,
+                            scroll: 0,
+                            selected_attachment: 0,
+                            loading,
+                        };
+                        if loading {
+                            self.request_discussion_posts(disc_id, &subject);
+                        }
+                    }
+                }
+                KeyCode::Char('o') => {
+                    if let Some(u) = url {
+                        match downloads::open_with_xdg(&u) {
+                            Ok(()) => self.status = format!("Opened {u}"),
+                            Err(err) => self.status = format!("xdg-open failed: {err}"),
+                        }
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let ContentView::ForumDiscussions {
+                        module, loading, ..
+                    } = &mut self.view
+                        && module.id == module_id
+                    {
+                        let m = module.clone();
+                        *loading = true;
+                        self.request_forum_discussions(&m);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if matches!(self.view, ContentView::ForumThread { .. }) {
+            let attachments: Vec<ModuleFile> = match &self.view {
+                ContentView::ForumThread { discussion, .. } => self
+                    .discussion_posts
+                    .get(&discussion.id)
+                    .map(|posts| {
+                        posts
+                            .iter()
+                            .flat_map(|p| p.attachments.iter().cloned())
+                            .collect()
+                    })
+                    .unwrap_or_else(|| discussion.attachments.clone()),
+                _ => Vec::new(),
+            };
+            let (section_id, section_name, module, selected_attachment) = match &mut self.view {
+                ContentView::ForumThread {
+                    section_id,
+                    section_name,
+                    module,
+                    scroll,
+                    selected_attachment,
+                    ..
+                } => match key.code {
+                    KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                        let sec_id = *section_id;
+                        let sec_name = section_name.clone();
+                        let m = module.clone();
+                        let mut sel = ListState::default();
+                        if self
+                            .forum_discussions
+                            .get(&m.id)
+                            .is_some_and(|d| !d.is_empty())
+                        {
+                            sel.select(Some(0));
+                        }
+                        self.view = ContentView::ForumDiscussions {
+                            section_id: sec_id,
+                            section_name: sec_name,
+                            module: m,
+                            selected: sel,
+                            loading: false,
+                        };
+                        return;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *scroll = scroll.saturating_sub(1);
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *scroll = scroll.saturating_add(1);
+                        return;
+                    }
+                    KeyCode::PageUp => {
+                        *scroll = scroll.saturating_sub(10);
+                        return;
+                    }
+                    KeyCode::PageDown => {
+                        *scroll = scroll.saturating_add(10);
+                        return;
+                    }
+                    KeyCode::Char('[') if !attachments.is_empty() => {
+                        *selected_attachment = selected_attachment.saturating_sub(1);
+                        return;
+                    }
+                    KeyCode::Char(']') if !attachments.is_empty() => {
+                        *selected_attachment =
+                            (*selected_attachment + 1).min(attachments.len() - 1);
+                        return;
+                    }
+                    _ => (
+                        *section_id,
+                        section_name.clone(),
+                        module.clone(),
+                        *selected_attachment,
+                    ),
+                },
+                _ => return,
+            };
+
+            if matches!(
+                key.code,
+                KeyCode::Enter | KeyCode::Char('d') | KeyCode::Char('o')
+            ) && let Some(file) = attachments.get(selected_attachment)
+            {
+                let mut synthetic = module;
+                synthetic.contents = attachments.clone();
+                let mode = match key.code {
+                    KeyCode::Char('d') => OpenAfter::None,
+                    KeyCode::Char('o') => OpenAfter::XdgOpen,
+                    _ => Self::preferred_open_mode(file),
+                };
+                self.open_or_download_file(
+                    section_id,
+                    section_name,
+                    synthetic,
+                    selected_attachment,
+                    mode,
+                );
+            }
+            return;
+        }
+
+        if matches!(self.view, ContentView::AssignmentView { .. }) {
+            let all_files: Vec<ModuleFile> = match &self.view {
+                ContentView::AssignmentView { module, .. } => {
+                    if let Some(details) = self.assignments.get(&module.id) {
+                        let mut f = details.intro_attachments.clone();
+                        f.extend(details.submission_files.iter().cloned());
+                        f
+                    } else {
+                        module.contents.clone()
+                    }
+                }
+                _ => Vec::new(),
+            };
+            let (section_id, section_name, module, selected_file) = match &mut self.view {
+                ContentView::AssignmentView {
+                    section_id,
+                    section_name,
+                    module,
+                    scroll,
+                    selected_file,
+                    ..
+                } => match key.code {
+                    KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                        self.view = ContentView::Outline;
+                        return;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if all_files.len() > 1 && *selected_file > 0 {
+                            *selected_file -= 1;
+                        } else {
+                            *scroll = scroll.saturating_sub(1);
+                        }
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if all_files.len() > 1 && *selected_file + 1 < all_files.len() {
+                            *selected_file += 1;
+                        } else {
+                            *scroll = scroll.saturating_add(1);
+                        }
+                        return;
+                    }
+                    KeyCode::PageUp => {
+                        *scroll = scroll.saturating_sub(10);
+                        return;
+                    }
+                    KeyCode::PageDown => {
+                        *scroll = scroll.saturating_add(10);
+                        return;
+                    }
+                    _ => (
+                        *section_id,
+                        section_name.clone(),
+                        module.clone(),
+                        *selected_file,
+                    ),
+                },
+                _ => return,
+            };
+
+            match key.code {
+                KeyCode::Char('x') => {
+                    self.toggle_module_done(section_id, module.id, &module.name);
+                }
+                KeyCode::Enter => {
+                    if let Some(file) = all_files.get(selected_file) {
+                        let mut synthetic = module;
+                        synthetic.contents = all_files.clone();
+                        let mode = Self::preferred_open_mode(file);
+                        self.open_or_download_file(
+                            section_id,
+                            section_name,
+                            synthetic,
+                            selected_file,
+                            mode,
+                        );
+                    } else if let Some(url) = &module.url {
+                        match downloads::open_with_xdg(url) {
+                            Ok(()) => self.status = format!("Opened {url}"),
+                            Err(err) => self.status = format!("xdg-open failed: {err}"),
+                        }
+                    }
+                }
+                KeyCode::Char('o') => {
+                    if all_files.get(selected_file).is_some() {
+                        let mut synthetic = module;
+                        synthetic.contents = all_files.clone();
+                        self.open_or_download_file(
+                            section_id,
+                            section_name,
+                            synthetic,
+                            selected_file,
+                            OpenAfter::XdgOpen,
+                        );
+                    } else if let Some(url) = &module.url {
+                        match downloads::open_with_xdg(url) {
+                            Ok(()) => self.status = format!("Opened {url}"),
+                            Err(err) => self.status = format!("xdg-open failed: {err}"),
+                        }
+                    }
+                }
+                KeyCode::Char('d') => {
+                    if all_files.get(selected_file).is_some() {
+                        let mut synthetic = module;
+                        synthetic.contents = all_files.clone();
+                        self.open_or_download_file(
+                            section_id,
+                            section_name,
+                            synthetic,
+                            selected_file,
+                            OpenAfter::None,
+                        );
+                    }
+                }
+                KeyCode::Char('D') => {
+                    let jobs: Vec<(String, ModuleFile)> = all_files
+                        .into_iter()
+                        .map(|f| (section_name.clone(), f))
+                        .collect();
+                    self.download_batch(jobs, module.name);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if matches!(self.view, ContentView::Detail { .. }) {
             let (section_id, section_name, module, selected_file) = match &mut self.view {
                 ContentView::Detail {
@@ -1931,6 +2442,44 @@ impl App {
                 };
                 if needs_fetch && let Some(cid) = course_id {
                     self.request_page_load(cid, &module);
+                }
+            }
+            ModuleKind::Forum => {
+                let has_cached = self.forum_discussions.contains_key(&module.id);
+                let loading = !has_cached && self.live.is_some();
+                let mut selected = ListState::default();
+                if self
+                    .forum_discussions
+                    .get(&module.id)
+                    .is_some_and(|d| !d.is_empty())
+                {
+                    selected.select(Some(0));
+                }
+                self.view = ContentView::ForumDiscussions {
+                    section_id,
+                    section_name,
+                    module: module.clone(),
+                    selected,
+                    loading,
+                };
+                if loading {
+                    self.request_forum_discussions(&module);
+                }
+            }
+            ModuleKind::Assign => {
+                let has_cached = self.assignments.contains_key(&module.id);
+                let loading = !has_cached && self.live.is_some();
+                let course_id = self.active_course_id();
+                self.view = ContentView::AssignmentView {
+                    section_id,
+                    section_name,
+                    module: module.clone(),
+                    scroll: 0,
+                    selected_file: 0,
+                    loading,
+                };
+                if loading && let Some(cid) = course_id {
+                    self.request_assignment_details(cid, &module);
                 }
             }
             _ => {
@@ -2362,6 +2911,83 @@ impl App {
                 );
                 return;
             }
+            ContentView::ForumDiscussions {
+                module,
+                selected,
+                loading,
+                ..
+            } => {
+                self.content_area = inner;
+                let discussions = self
+                    .forum_discussions
+                    .get(&module.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                render_forum_discussions(
+                    frame,
+                    inner,
+                    module,
+                    discussions,
+                    selected,
+                    *loading,
+                    chrome,
+                );
+                return;
+            }
+            ContentView::ForumThread {
+                module,
+                discussion,
+                scroll,
+                selected_attachment,
+                loading,
+                ..
+            } => {
+                self.content_area = inner;
+                let posts = self
+                    .discussion_posts
+                    .get(&discussion.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                render_forum_thread(
+                    frame,
+                    inner,
+                    module,
+                    discussion,
+                    posts,
+                    *scroll,
+                    *selected_attachment,
+                    *loading,
+                    chrome,
+                );
+                return;
+            }
+            ContentView::AssignmentView {
+                section_name,
+                module,
+                scroll,
+                selected_file,
+                loading,
+                ..
+            } => {
+                self.content_area = inner;
+                let done = self.local_state.is_module_done(module.id);
+                let details = self.assignments.get(&module.id);
+                render_assignment_view(
+                    frame,
+                    inner,
+                    module,
+                    details,
+                    done,
+                    *loading,
+                    *scroll,
+                    *selected_file,
+                    active_course.as_ref(),
+                    section_name,
+                    dl_base.as_deref(),
+                    chrome,
+                );
+                return;
+            }
             ContentView::Outline => {}
         }
 
@@ -2569,6 +3195,12 @@ impl App {
             "o Open externally   Esc/← Back   q Quit"
         } else if matches!(self.view, ContentView::TextPreview { .. }) {
             "↑↓ Scroll   e Edit   p Open/Link PDF   P Set PDF   o External   Esc/← Back   q Quit"
+        } else if matches!(self.view, ContentView::ForumDiscussions { .. }) {
+            "↑↓ Select   Enter Open thread   o Browser   r Refresh   Esc/← Back   q Quit"
+        } else if matches!(self.view, ContentView::ForumThread { .. }) {
+            "↑↓ Scroll   [/] Attachment   Enter/d File   Esc/← Threads   q Quit"
+        } else if matches!(self.view, ContentView::AssignmentView { .. }) {
+            "↑↓ Move   Enter Open   d Download   D All   o Browser/External   x Done   Esc/← Back   q Quit"
         } else if matches!(self.view, ContentView::Detail { .. }) {
             "↑↓ Move   Enter Open   o External   d Download   D All   x Done   Esc/← Back   q Quit"
         } else if self.focus == Focus::Content {
@@ -2598,6 +3230,470 @@ impl App {
 
         frame.render_widget(Paragraph::new(line).style(chrome.panel()), area);
     }
+}
+
+fn render_forum_discussions(
+    frame: &mut Frame,
+    area: Rect,
+    module: &Module,
+    discussions: &[ForumDiscussion],
+    selected: &mut ListState,
+    loading: bool,
+    chrome: Chrome,
+) {
+    let [header_area, body_area] =
+        Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(area);
+
+    let header_block = Block::new()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::new().fg(chrome.border))
+        .style(chrome.canvas_style());
+    let header_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "[NEWS] ",
+                Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                module.name.as_str(),
+                Style::new().fg(chrome.text).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(Span::styled(
+            module
+                .description
+                .as_deref()
+                .unwrap_or("Forum & announcements"),
+            Style::new().fg(chrome.muted),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(header_lines)
+            .block(header_block)
+            .style(chrome.canvas_style()),
+        header_area,
+    );
+
+    if loading {
+        frame.render_widget(
+            Paragraph::new("Loading discussions from Moodle...")
+                .style(Style::new().fg(chrome.muted).bg(chrome.canvas)),
+            body_area,
+        );
+        return;
+    }
+
+    if discussions.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No discussions posted yet.")
+                .style(Style::new().fg(chrome.muted).bg(chrome.canvas)),
+            body_area,
+        );
+        return;
+    }
+
+    let row_width = usize::from(body_area.width).saturating_sub(1);
+    let items: Vec<ListItem<'static>> = discussions
+        .iter()
+        .map(|d| {
+            let pin = if d.pinned { "PIN " } else { "    " };
+            let replies = if d.num_replies == 0 {
+                String::new()
+            } else if d.num_replies == 1 {
+                " · 1 reply".to_owned()
+            } else {
+                format!(" · {} replies", d.num_replies)
+            };
+            let right_text = format!(
+                "{} · {}{}",
+                d.author,
+                dates::format_unix_date(d.modified),
+                replies
+            );
+            let line = right_aligned_line(
+                vec![
+                    Span::styled(
+                        pin,
+                        Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(d.subject.clone(), Style::new().fg(chrome.text)),
+                ],
+                Span::styled(right_text, Style::new().fg(chrome.muted)),
+                row_width,
+            );
+            ListItem::new(line).style(chrome.canvas_style())
+        })
+        .collect();
+
+    let list = List::new(items)
+        .style(chrome.canvas_style())
+        .highlight_style(chrome.selection().add_modifier(Modifier::BOLD));
+    frame.render_stateful_widget(list, body_area, selected);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_forum_thread(
+    frame: &mut Frame,
+    area: Rect,
+    module: &Module,
+    discussion: &ForumDiscussion,
+    posts: &[ForumPost],
+    scroll: u16,
+    selected_attachment: usize,
+    loading: bool,
+    chrome: Chrome,
+) {
+    let [header_area, body_area] =
+        Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(area);
+
+    let header_block = Block::new()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::new().fg(chrome.border))
+        .style(chrome.canvas_style());
+    let header_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("[{}] ", module.name),
+                Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                discussion.subject.as_str(),
+                Style::new().fg(chrome.text).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!(
+                "Started by {} · {}",
+                discussion.author,
+                dates::format_unix_datetime(discussion.modified)
+            ),
+            Style::new().fg(chrome.muted),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(header_lines)
+            .block(header_block)
+            .style(chrome.canvas_style()),
+        header_area,
+    );
+
+    if loading {
+        frame.render_widget(
+            Paragraph::new("Loading thread posts from Moodle...")
+                .style(Style::new().fg(chrome.muted).bg(chrome.canvas)),
+            body_area,
+        );
+        return;
+    }
+
+    let row_width = usize::from(body_area.width).saturating_sub(1);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut attachment_idx = 0usize;
+
+    if posts.is_empty() {
+        for line in discussion.message.lines() {
+            lines.push(Line::from(Span::styled(
+                line.to_owned(),
+                Style::new().fg(chrome.text),
+            )));
+        }
+    } else {
+        for (idx, post) in posts.iter().enumerate() {
+            if idx > 0 {
+                lines.push(Line::from(Span::styled(
+                    "─".repeat(row_width.min(80)),
+                    Style::new().fg(chrome.border),
+                )));
+            }
+            lines.push(right_aligned_line(
+                vec![Span::styled(
+                    post.author.clone(),
+                    Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+                )],
+                Span::styled(
+                    dates::format_unix_datetime(post.created),
+                    Style::new().fg(chrome.muted),
+                ),
+                row_width,
+            ));
+            lines.push(Line::raw(""));
+            for line in post.message.lines() {
+                lines.push(Line::from(Span::styled(
+                    line.to_owned(),
+                    Style::new().fg(chrome.text),
+                )));
+            }
+            if !post.attachments.is_empty() {
+                lines.push(Line::raw(""));
+                for file in &post.attachments {
+                    let is_sel = attachment_idx == selected_attachment;
+                    let prefix = if is_sel { "▸ " } else { "  " };
+                    let style = if is_sel {
+                        chrome.selection().add_modifier(Modifier::BOLD)
+                    } else {
+                        chrome.canvas_style()
+                    };
+                    lines.push(
+                        right_aligned_line(
+                            vec![
+                                Span::styled(prefix, Style::new().fg(chrome.accent)),
+                                Span::styled("[FILE] ", Style::new().fg(chrome.accent)),
+                                Span::styled(file.filename.clone(), Style::new().fg(chrome.text)),
+                            ],
+                            Span::styled(
+                                format!("({})", format_bytes(file.filesize)),
+                                Style::new().fg(chrome.muted),
+                            ),
+                            row_width,
+                        )
+                        .style(style),
+                    );
+                    attachment_idx += 1;
+                }
+            }
+            lines.push(Line::raw(""));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(chrome.canvas_style())
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        body_area,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_assignment_view(
+    frame: &mut Frame,
+    area: Rect,
+    module: &Module,
+    details: Option<&AssignmentDetails>,
+    done: bool,
+    loading: bool,
+    scroll: u16,
+    selected_file: usize,
+    course: Option<&Course>,
+    section_name: &str,
+    download_base: Option<&Path>,
+    chrome: Chrome,
+) {
+    let [header_area, body_area] =
+        Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(area);
+
+    let header_block = Block::new()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::new().fg(chrome.border))
+        .style(chrome.canvas_style());
+    let done_prefix = if done { "✓ " } else { "" };
+    let header_lines = vec![
+        right_aligned_line(
+            vec![
+                Span::styled(
+                    format!("{done_prefix}[TASK] "),
+                    Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    module.name.clone(),
+                    Style::new().fg(chrome.text).add_modifier(Modifier::BOLD),
+                ),
+            ],
+            Span::styled(
+                if done { "Done" } else { "" },
+                Style::new().fg(chrome.accent),
+            ),
+            usize::from(header_area.width).saturating_sub(1),
+        ),
+        Line::from(Span::styled(
+            module
+                .url
+                .as_deref()
+                .unwrap_or("Press Esc or ← to return to course outline"),
+            Style::new().fg(chrome.muted),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(header_lines)
+            .block(header_block)
+            .style(chrome.canvas_style()),
+        header_area,
+    );
+
+    let row_width = usize::from(body_area.width).saturating_sub(1);
+    let mut lines: Vec<Line> = Vec::new();
+
+    if loading {
+        lines.push(Line::from(Span::styled(
+            "Loading assignment details from Moodle...",
+            Style::new().fg(chrome.muted),
+        )));
+    } else if let Some(d) = details {
+        if let Some(due) = d.due_date {
+            lines.push(Line::from(vec![
+                Span::styled("Due:         ", Style::new().fg(chrome.muted)),
+                Span::styled(
+                    format!(
+                        "{}  ({})",
+                        dates::format_unix_datetime(due),
+                        dates::format_relative_due(due)
+                    ),
+                    Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+        if let Some(cutoff) = d.cutoff_date {
+            lines.push(Line::from(vec![
+                Span::styled("Cut-off:     ", Style::new().fg(chrome.muted)),
+                Span::styled(
+                    dates::format_unix_datetime(cutoff),
+                    Style::new().fg(chrome.text),
+                ),
+            ]));
+        }
+        if let Some(sub) = &d.submission_status {
+            let label = match sub.as_str() {
+                "submitted" => "Submitted",
+                "draft" => "Draft (not submitted)",
+                "new" => "Not submitted",
+                other => other,
+            };
+            lines.push(Line::from(vec![
+                Span::styled("Submission:  ", Style::new().fg(chrome.muted)),
+                Span::styled(label, Style::new().fg(chrome.text)),
+            ]));
+        }
+        if let Some(grad) = &d.grading_status {
+            let mut text = match grad.as_str() {
+                "graded" => "Graded".to_owned(),
+                "notgraded" => "Not graded".to_owned(),
+                other => other.to_owned(),
+            };
+            if let Some(grade) = &d.grade {
+                text.push_str(&format!(" — {grade}"));
+            }
+            lines.push(Line::from(vec![
+                Span::styled("Grading:     ", Style::new().fg(chrome.muted)),
+                Span::styled(text, Style::new().fg(chrome.text)),
+            ]));
+        }
+        if !lines.is_empty() {
+            lines.push(Line::raw(""));
+        }
+
+        if !d.intro.trim().is_empty() {
+            for line in d.intro.lines() {
+                lines.push(Line::from(Span::styled(
+                    line.to_owned(),
+                    Style::new().fg(chrome.text),
+                )));
+            }
+            lines.push(Line::raw(""));
+        }
+
+        let mut file_idx = 0usize;
+        if !d.intro_attachments.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("Attachments ({}):", d.intro_attachments.len()),
+                Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+            )));
+            for file in &d.intro_attachments {
+                lines.push(render_file_row(
+                    file,
+                    file_idx == selected_file,
+                    course,
+                    section_name,
+                    download_base,
+                    row_width,
+                    chrome,
+                ));
+                file_idx += 1;
+            }
+            lines.push(Line::raw(""));
+        }
+
+        if !d.submission_files.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("Your submission ({}):", d.submission_files.len()),
+                Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+            )));
+            for file in &d.submission_files {
+                lines.push(render_file_row(
+                    file,
+                    file_idx == selected_file,
+                    course,
+                    section_name,
+                    download_base,
+                    row_width,
+                    chrome,
+                ));
+                file_idx += 1;
+            }
+        }
+    } else if let Some(desc) = &module.description {
+        for line in desc.lines() {
+            lines.push(Line::from(Span::styled(
+                line.to_owned(),
+                Style::new().fg(chrome.text),
+            )));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(chrome.canvas_style())
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        body_area,
+    );
+}
+
+fn render_file_row(
+    file: &ModuleFile,
+    is_selected: bool,
+    course: Option<&Course>,
+    section_name: &str,
+    download_base: Option<&Path>,
+    row_width: usize,
+    chrome: Chrome,
+) -> Line<'static> {
+    let prefix = if is_selected { "▸ " } else { "  " };
+    let row_style = if is_selected {
+        chrome.selection().add_modifier(Modifier::BOLD)
+    } else {
+        chrome.canvas_style()
+    };
+    let path_prefix = if file.filepath.is_empty() || file.filepath == "/" {
+        String::new()
+    } else {
+        file.filepath.clone()
+    };
+    let is_local = course.zip(download_base).is_some_and(|(c, base)| {
+        let p = downloads::target_path(base, c, section_name, file);
+        downloads::is_downloaded(&p, file.filesize)
+    });
+    let right_meta = if is_local {
+        format!("local · ({})", format_bytes(file.filesize))
+    } else {
+        format!("({})", format_bytes(file.filesize))
+    };
+    let right_style = if is_local {
+        Style::new().fg(chrome.accent)
+    } else {
+        Style::new().fg(chrome.muted)
+    };
+    right_aligned_line(
+        vec![
+            Span::styled(prefix, Style::new().fg(chrome.accent)),
+            Span::styled(
+                format!("{path_prefix}{}", file.filename),
+                Style::new().fg(chrome.text),
+            ),
+        ],
+        Span::styled(right_meta, right_style),
+        row_width,
+    )
+    .style(row_style)
 }
 
 #[allow(clippy::too_many_arguments)]

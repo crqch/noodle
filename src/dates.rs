@@ -28,6 +28,59 @@ impl CivilDate {
     }
 }
 
+pub fn format_unix_datetime(secs: i64) -> String {
+    if secs <= 0 {
+        return "—".to_owned();
+    }
+    let date = CivilDate::from_unix_secs(secs);
+    let rem = secs.rem_euclid(SECONDS_PER_DAY);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        date.year, date.month, date.day, hour, minute
+    )
+}
+
+pub fn format_unix_date(secs: i64) -> String {
+    if secs <= 0 {
+        return "—".to_owned();
+    }
+    let date = CivilDate::from_unix_secs(secs);
+    format!("{:04}-{:02}-{:02}", date.year, date.month, date.day)
+}
+
+pub fn format_relative_due(due_secs: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    format_relative_delta(due_secs - now)
+}
+
+fn format_relative_delta(delta: i64) -> String {
+    let abs = delta.unsigned_abs();
+    let days = abs / 86_400;
+    let hours = (abs % 86_400) / 3600;
+    let mins = (abs % 3600) / 60;
+    let span = if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    };
+    if delta >= 0 {
+        format!("in {span}")
+    } else {
+        format!("{span} ago")
+    }
+}
+
 /// Returns true if a section corresponds to the current week, either via Moodle's
 /// weekly course format (`course_format == Some("weeks")` + `course_startdate`) or
 /// by parsing a date / date range from the section's title.
@@ -409,5 +462,22 @@ mod tests {
             "Week 2",
             today
         ));
+    }
+
+    #[test]
+    fn formats_unix_dates_and_relative_deltas() {
+        let ts = CivilDate {
+            year: 2026,
+            month: 12,
+            day: 10,
+        }
+        .to_days()
+            * SECONDS_PER_DAY
+            + 14 * 3600
+            + 30 * 60;
+        assert_eq!(format_unix_date(ts), "2026-12-10");
+        assert_eq!(format_unix_datetime(ts), "2026-12-10 14:30 UTC");
+        assert_eq!(format_relative_delta(3 * 86_400 + 2 * 3600), "in 3d 2h");
+        assert_eq!(format_relative_delta(-3600 - 15 * 60), "1h 15m ago");
     }
 }
