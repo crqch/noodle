@@ -1,0 +1,382 @@
+use std::collections::BTreeMap;
+
+use crate::model::{Course, Module, ModuleFile, ModuleKind, Section};
+
+pub struct DemoData {
+    pub site_name: String,
+    pub user_fullname: String,
+    pub courses: Vec<Course>,
+    pub sections: BTreeMap<u64, Vec<Section>>,
+}
+
+pub fn demo_data() -> DemoData {
+    let courses = vec![
+        Course {
+            id: 101,
+            shortname: "AiSD-2026".into(),
+            fullname: "Algorithms and Data Structures".into(),
+            summary:
+                "Divide and conquer, dynamic programming, graph algorithms, amortized analysis."
+                    .into(),
+            is_favourite: true,
+            hidden: false,
+            progress: Some(72.0),
+        },
+        Course {
+            id: 102,
+            shortname: "SO-2026".into(),
+            fullname: "Operating Systems".into(),
+            summary: "Processes, virtual memory, scheduling, filesystems, and POSIX concurrency."
+                .into(),
+            is_favourite: true,
+            hidden: false,
+            progress: Some(55.0),
+        },
+        Course {
+            id: 103,
+            shortname: "PF-2026".into(),
+            fullname: "Functional Programming".into(),
+            summary: "OCaml, algebraic data types, type inference, monads, and laziness.".into(),
+            is_favourite: false,
+            hidden: false,
+            progress: Some(40.0),
+        },
+        Course {
+            id: 104,
+            shortname: "SK-2026".into(),
+            fullname: "Computer Networks".into(),
+            summary: "TCP/IP, routing protocols, DNS, TLS, and socket programming.".into(),
+            is_favourite: false,
+            hidden: false,
+            progress: None,
+        },
+    ];
+
+    let mut sections = BTreeMap::new();
+
+    sections.insert(
+        101,
+        vec![
+            Section {
+                id: 1010,
+                section_num: 0,
+                name: "General".into(),
+                summary: "Course syllabus, grading rules, and announcements.".into(),
+                modules: vec![
+                    Module {
+                        id: 10101,
+                        instance: Some(1),
+                        name: "Announcements".into(),
+                        kind: ModuleKind::Forum,
+                        description: Some(
+                            "Official course announcements. Check before every lab session.".into(),
+                        ),
+                        url: Some("https://skos.ii.uni.wroc.pl/mod/forum/view.php?id=10101".into()),
+                        contents: vec![],
+                        page_content: Some(
+                            "• [Dec 08] Lab 6 deadline extended to Sunday 23:59.\n• [Dec 01] Midterm grades have been published.\n• [Oct 05] Welcome to Algorithms & Data Structures!"
+                                .into(),
+                        ),
+                    },
+                    Module {
+                        id: 10102,
+                        instance: Some(2),
+                        name: "Course Syllabus & Grading Rules".into(),
+                        kind: ModuleKind::Page,
+                        description: None,
+                        url: Some("https://skos.ii.uni.wroc.pl/mod/page/view.php?id=10102".into()),
+                        contents: vec![],
+                        page_content: Some(
+                            "Grading breakdown:\n\n  • 6 programming assignments: 60%\n  • Weekly problem sets: 15%\n  • Final written exam: 25%\n\nYou need at least 50% on both programming assignments and the final exam to pass."
+                                .into(),
+                        ),
+                    },
+                ],
+            },
+            Section {
+                id: 1011,
+                section_num: 1,
+                name: "Week 1 — Asymptotics & Divide and Conquer".into(),
+                summary: String::new(),
+                modules: vec![
+                    Module {
+                        id: 10111,
+                        instance: Some(10),
+                        name: "Lecture 01 — Master Theorem & Recurrences".into(),
+                        kind: ModuleKind::Resource,
+                        description: Some("Annotated lecture slides.".into()),
+                        url: None,
+                        contents: vec![ModuleFile {
+                            filename: "lecture01_master_theorem.pdf".into(),
+                            filepath: "/".into(),
+                            filesize: 1_842_110,
+                            fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10111/lecture01_master_theorem.pdf".into(),
+                            timemodified: Some(1_760_000_000),
+                            mimetype: Some("application/pdf".into()),
+                        }],
+                        page_content: None,
+                    },
+                    Module {
+                        id: 10112,
+                        instance: Some(11),
+                        name: "Problem Set 1 — Solutions & Examples".into(),
+                        kind: ModuleKind::Folder,
+                        description: Some("Reference code and worked examples.".into()),
+                        url: None,
+                        contents: vec![
+                            ModuleFile {
+                                filename: "ps01_tasks.pdf".into(),
+                                filepath: "/".into(),
+                                filesize: 312_400,
+                                fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10112/ps01_tasks.pdf".into(),
+                                timemodified: Some(1_760_080_000),
+                                mimetype: Some("application/pdf".into()),
+                            },
+                            ModuleFile {
+                                filename: "karatsuba.rs".into(),
+                                filepath: "/code/".into(),
+                                filesize: 4_820,
+                                fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10112/karatsuba.rs".into(),
+                                timemodified: Some(1_760_080_100),
+                                mimetype: Some("text/plain".into()),
+                            },
+                            ModuleFile {
+                                filename: "recursion_tree.png".into(),
+                                filepath: "/diagrams/".into(),
+                                filesize: 198_500,
+                                fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10112/recursion_tree.png".into(),
+                                timemodified: Some(1_760_080_200),
+                                mimetype: Some("image/png".into()),
+                            },
+                        ],
+                        page_content: None,
+                    },
+                    Module {
+                        id: 10113,
+                        instance: Some(12),
+                        name: "Visualgo — Sorting & Trees".into(),
+                        kind: ModuleKind::Url,
+                        description: Some("Interactive algorithm visualizations.".into()),
+                        url: Some("https://visualgo.net/en".into()),
+                        contents: vec![],
+                        page_content: None,
+                    },
+                ],
+            },
+            Section {
+                id: 1012,
+                section_num: 2,
+                name: "Week 2 — Dynamic Programming".into(),
+                summary: String::new(),
+                modules: vec![
+                    Module {
+                        id: 10121,
+                        instance: Some(20),
+                        name: "Lecture 02 — Knapsack, LCS & Edit Distance".into(),
+                        kind: ModuleKind::Resource,
+                        description: None,
+                        url: None,
+                        contents: vec![ModuleFile {
+                            filename: "lecture02_dp.pdf".into(),
+                            filepath: "/".into(),
+                            filesize: 2_410_900,
+                            fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10121/lecture02_dp.pdf".into(),
+                            timemodified: Some(1_760_600_000),
+                            mimetype: Some("application/pdf".into()),
+                        }],
+                        page_content: None,
+                    },
+                    Module {
+                        id: 10122,
+                        instance: Some(21),
+                        name: "Lab 2 — Weighted Interval Scheduling".into(),
+                        kind: ModuleKind::Assign,
+                        description: Some(
+                            "Implement an O(n log n) solver in C++ or Rust. Submit a single source file before Sunday 23:59."
+                                .into(),
+                        ),
+                        url: Some("https://skos.ii.uni.wroc.pl/mod/assign/view.php?id=10122".into()),
+                        contents: vec![ModuleFile {
+                            filename: "lab02_spec.pdf".into(),
+                            filepath: "/".into(),
+                            filesize: 245_000,
+                            fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10122/lab02_spec.pdf".into(),
+                            timemodified: Some(1_760_600_500),
+                            mimetype: Some("application/pdf".into()),
+                        }],
+                        page_content: None,
+                    },
+                ],
+            },
+        ],
+    );
+
+    sections.insert(
+        102,
+        vec![
+            Section {
+                id: 1020,
+                section_num: 0,
+                name: "General".into(),
+                summary: "POSIX lab instructions and Git workflow.".into(),
+                modules: vec![
+                    Module {
+                        id: 10201,
+                        instance: Some(30),
+                        name: "Course News & Deadlines".into(),
+                        kind: ModuleKind::Forum,
+                        description: Some("Lab updates and errata.".into()),
+                        url: None,
+                        contents: vec![],
+                        page_content: Some(
+                            "• [Dec 09] Shell lab test harness updated (pull latest main).\n• [Nov 22] Office hours moved to room 108."
+                                .into(),
+                        ),
+                    },
+                    Module {
+                        id: 10202,
+                        instance: Some(31),
+                        name: "Linux Kernel & POSIX Man Pages".into(),
+                        kind: ModuleKind::Url,
+                        description: Some("Online manual reference.".into()),
+                        url: Some("https://man7.org/linux/man-pages/".into()),
+                        contents: vec![],
+                        page_content: None,
+                    },
+                ],
+            },
+            Section {
+                id: 1021,
+                section_num: 1,
+                name: "Processes, Signals & Virtual Memory".into(),
+                summary: String::new(),
+                modules: vec![
+                    Module {
+                        id: 10211,
+                        instance: Some(32),
+                        name: "Slides — fork, execve, waitpid & Signals".into(),
+                        kind: ModuleKind::Resource,
+                        description: None,
+                        url: None,
+                        contents: vec![ModuleFile {
+                            filename: "so_03_processes.pdf".into(),
+                            filepath: "/".into(),
+                            filesize: 3_120_000,
+                            fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10211/so_03_processes.pdf".into(),
+                            timemodified: Some(1_761_000_000),
+                            mimetype: Some("application/pdf".into()),
+                        }],
+                        page_content: None,
+                    },
+                    Module {
+                        id: 10212,
+                        instance: Some(33),
+                        name: "Project — Mini POSIX Shell".into(),
+                        kind: ModuleKind::Assign,
+                        description: Some(
+                            "Build a job-control shell supporting pipelines, redirection, Ctrl-C/Ctrl-Z, and fg/bg builtins."
+                                .into(),
+                        ),
+                        url: None,
+                        contents: vec![ModuleFile {
+                            filename: "shell_starter.tar.gz".into(),
+                            filepath: "/".into(),
+                            filesize: 64_512,
+                            fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10212/shell_starter.tar.gz".into(),
+                            timemodified: Some(1_761_100_000),
+                            mimetype: Some("application/gzip".into()),
+                        }],
+                        page_content: None,
+                    },
+                ],
+            },
+        ],
+    );
+
+    // Course 103 intentionally has NO forums/announcements to reflect courses without any.
+    sections.insert(
+        103,
+        vec![Section {
+            id: 1030,
+            section_num: 1,
+            name: "OCaml Basics & Algebraic Data Types".into(),
+            summary: String::new(),
+            modules: vec![
+                Module {
+                    id: 10301,
+                    instance: Some(40),
+                    name: "Lecture 01 — Pattern Matching & Higher-Order Functions".into(),
+                    kind: ModuleKind::Resource,
+                    description: None,
+                    url: None,
+                    contents: vec![ModuleFile {
+                        filename: "pf_01_ocaml.pdf".into(),
+                        filepath: "/".into(),
+                        filesize: 940_000,
+                        fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10301/pf_01_ocaml.pdf".into(),
+                        timemodified: Some(1_761_200_000),
+                        mimetype: Some("application/pdf".into()),
+                    }],
+                    page_content: None,
+                },
+                Module {
+                    id: 10302,
+                    instance: Some(41),
+                    name: "Environment Setup (opam + dune)".into(),
+                    kind: ModuleKind::Page,
+                    description: None,
+                    url: None,
+                    contents: vec![],
+                    page_content: Some(
+                        "Install OCaml 5.2 via opam:\n\n  opam init\n  opam switch create 5.2.0\n  opam install dune utop ocaml-lsp-server\n\nRun `dune test` inside each lab repository to check your solutions."
+                            .into(),
+                    ),
+                },
+            ],
+        }],
+    );
+
+    sections.insert(
+        104,
+        vec![Section {
+            id: 1040,
+            section_num: 1,
+            name: "Transport Layer & Routing".into(),
+            summary: String::new(),
+            modules: vec![Module {
+                id: 10401,
+                instance: Some(50),
+                name: "Wireshark Lab Packet Captures".into(),
+                kind: ModuleKind::Folder,
+                description: Some("Sample pcapng captures for TCP congestion control.".into()),
+                url: None,
+                contents: vec![
+                    ModuleFile {
+                        filename: "tcp_cubic.pcapng".into(),
+                        filepath: "/".into(),
+                        filesize: 4_520_100,
+                        fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10401/tcp_cubic.pcapng".into(),
+                        timemodified: Some(1_761_400_000),
+                        mimetype: Some("application/octet-stream".into()),
+                    },
+                    ModuleFile {
+                        filename: "dns_lookup.pcapng".into(),
+                        filepath: "/".into(),
+                        filesize: 128_400,
+                        fileurl: "https://skos.ii.uni.wroc.pl/webservice/pluginfile.php/10401/dns_lookup.pcapng".into(),
+                        timemodified: Some(1_761_400_100),
+                        mimetype: Some("application/octet-stream".into()),
+                    },
+                ],
+                page_content: None,
+            }],
+        }],
+    );
+
+    DemoData {
+        site_name: "SKOS Demo Moodle".into(),
+        user_fullname: "Demo Student".into(),
+        courses,
+        sections,
+    }
+}
