@@ -18,7 +18,7 @@ pub fn demo_data() -> DemoData {
     let courses = vec![
         Course {
             id: 101,
-            shortname: "AiSD-2026".into(),
+            shortname: "AiSD-2026Z".into(),
             fullname: "Algorithms and Data Structures".into(),
             summary:
                 "Divide and conquer, dynamic programming, graph algorithms, amortized analysis."
@@ -32,7 +32,7 @@ pub fn demo_data() -> DemoData {
         },
         Course {
             id: 102,
-            shortname: "SO-2026".into(),
+            shortname: "SO-2026Z".into(),
             fullname: "Operating Systems".into(),
             summary: "Processes, virtual memory, scheduling, filesystems, and POSIX concurrency."
                 .into(),
@@ -45,7 +45,7 @@ pub fn demo_data() -> DemoData {
         },
         Course {
             id: 103,
-            shortname: "PF-2025/26".into(),
+            shortname: "PF-2025/26L".into(),
             fullname: "Functional Programming (25/26)".into(),
             summary: "OCaml, algebraic data types, type inference, monads, and laziness.".into(),
             is_favourite: false,
@@ -57,7 +57,7 @@ pub fn demo_data() -> DemoData {
         },
         Course {
             id: 104,
-            shortname: "SK-2025/2026".into(),
+            shortname: "SK-2025/2026Z".into(),
             fullname: "Computer Networks 2025/2026".into(),
             summary: "TCP/IP, routing protocols, DNS, TLS, and socket programming.".into(),
             is_favourite: false,

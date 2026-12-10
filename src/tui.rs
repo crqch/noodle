@@ -30,7 +30,7 @@ use crate::{
     appearance::Chrome,
     cache::DiskCache,
     config::Config,
-    dates::{self, AcademicYear, CivilDate},
+    dates::{self, AcademicTerm, CivilDate},
     downloads,
     fake::DemoData,
     model::{
@@ -132,7 +132,7 @@ struct LinkPickerModal {
 #[derive(Clone)]
 enum SidebarRow {
     YearGroup {
-        key: Option<AcademicYear>,
+        key: Option<AcademicTerm>,
         label: String,
         count: usize,
         is_current: bool,
@@ -251,7 +251,7 @@ pub struct App {
     active_course_id: Option<u64>,
     selected_course: ListState,
     selected_row: ListState,
-    collapsed_years: BTreeSet<Option<AcademicYear>>,
+    collapsed_years: BTreeSet<Option<AcademicTerm>>,
     initialized_year_folds: bool,
     collapsed_sections: BTreeSet<u64>,
     initialized_fold_courses: BTreeSet<u64>,
@@ -1181,17 +1181,19 @@ impl App {
         self.initialized_year_folds = true;
 
         let today = CivilDate::today_utc();
-        let current_ay = AcademicYear::from_date(today);
+        let current_term = AcademicTerm::from_date(today);
         let visible = self.visible_courses();
-        let mut keys: Vec<Option<AcademicYear>> = visible
+        let mut keys: Vec<Option<AcademicTerm>> = visible
             .iter()
-            .map(|c| dates::detect_course_year(&c.fullname, &c.shortname, c.startdate, today))
+            .map(|c| {
+                dates::detect_course_term(&c.fullname, &c.shortname, c.startdate, c.enddate, today)
+            })
             .collect();
         keys.sort_by(|a, b| b.cmp(a));
         keys.dedup();
 
-        let open_key = if keys.contains(&Some(current_ay)) {
-            Some(current_ay)
+        let open_key = if keys.contains(&Some(current_term)) {
+            Some(current_term)
         } else {
             keys.first().copied().flatten()
         };
@@ -1230,9 +1232,9 @@ impl App {
             String::new()
         };
         let today = CivilDate::today_utc();
-        let current_ay = AcademicYear::from_date(today);
+        let current_term = AcademicTerm::from_date(today);
 
-        let mut groups: BTreeMap<Option<AcademicYear>, Vec<&Course>> = BTreeMap::new();
+        let mut groups: BTreeMap<Option<AcademicTerm>, Vec<&Course>> = BTreeMap::new();
         for course in self.visible_courses() {
             if !query.is_empty()
                 && !course.fullname.to_ascii_lowercase().contains(&query)
@@ -1240,18 +1242,19 @@ impl App {
             {
                 continue;
             }
-            let key = dates::detect_course_year(
+            let key = dates::detect_course_term(
                 &course.fullname,
                 &course.shortname,
                 course.startdate,
+                course.enddate,
                 today,
             );
             groups.entry(key).or_default().push(course);
         }
 
-        let mut ordered_keys: Vec<Option<AcademicYear>> = groups.keys().copied().collect();
+        let mut ordered_keys: Vec<Option<AcademicTerm>> = groups.keys().copied().collect();
         ordered_keys.sort_by(|a, b| match (a, b) {
-            (Some(ya), Some(yb)) => yb.cmp(ya),
+            (Some(ta), Some(tb)) => tb.cmp(ta),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
@@ -1263,10 +1266,10 @@ impl App {
                 continue;
             };
             let label = match key {
-                Some(ay) => ay.label(),
+                Some(term) => term.label(),
                 None => "Other".to_owned(),
             };
-            let is_current = key == Some(current_ay);
+            let is_current = key == Some(current_term);
             let collapsed = query.is_empty() && self.collapsed_years.contains(&key);
             rows.push(SidebarRow::YearGroup {
                 key,
