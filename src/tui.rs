@@ -26,6 +26,7 @@ use crate::{
     appearance::Chrome,
     cache::DiskCache,
     config::Config,
+    dates::{self, CivilDate},
     fake::DemoData,
     model::{Course, Module, ModuleKind, Section, format_bytes},
     moodle::MoodleClient,
@@ -58,6 +59,7 @@ enum OutlineRow {
         module_count: usize,
         done_count: usize,
         done: bool,
+        is_current_week: bool,
         collapsed: bool,
     },
     Module {
@@ -101,6 +103,7 @@ pub struct App {
     selected_course: ListState,
     selected_row: ListState,
     collapsed_sections: BTreeSet<u64>,
+    initialized_fold_courses: BTreeSet<u64>,
     filter_active: bool,
     filter_query: String,
     settings: Option<Settings>,
@@ -120,7 +123,7 @@ impl App {
         let mut selected_row = ListState::default();
         selected_row.select(Some(0));
 
-        Self {
+        let mut app = Self {
             site_label: demo.site_name,
             user_label: demo.user_fullname,
             is_demo: true,
@@ -135,6 +138,7 @@ impl App {
             selected_course,
             selected_row,
             collapsed_sections: BTreeSet::new(),
+            initialized_fold_courses: BTreeSet::new(),
             filter_active: false,
             filter_query: String::new(),
             settings: None,
@@ -143,7 +147,9 @@ impl App {
             content_area: Rect::default(),
             pointer: None,
             should_quit: false,
-        }
+        };
+        app.apply_initial_week_fold();
+        app
     }
 
     pub fn from_live(
@@ -197,6 +203,7 @@ impl App {
             selected_course,
             selected_row,
             collapsed_sections: BTreeSet::new(),
+            initialized_fold_courses: BTreeSet::new(),
             filter_active: false,
             filter_query: String::new(),
             settings: None,
@@ -207,6 +214,7 @@ impl App {
             should_quit: false,
         };
         app.clamp_selections();
+        app.apply_initial_week_fold();
         Ok(app)
     }
 
@@ -299,6 +307,7 @@ impl App {
                             let _ = live.cache.save();
                         }
                         if self.active_course_id() == Some(course_id) {
+                            self.apply_initial_week_fold();
                             self.clamp_selections();
                             self.status = format!("Synced {section_count} sections");
                         }
@@ -362,14 +371,67 @@ impl App {
         self.active_course().map(|course| course.id)
     }
 
+    fn apply_initial_week_fold(&mut self) {
+        let Some(course) = self.active_course().cloned() else {
+            return;
+        };
+        if self.initialized_fold_courses.contains(&course.id) {
+            return;
+        }
+        let Some(sections) = self.sections.get(&course.id) else {
+            return;
+        };
+        if sections.is_empty() {
+            return;
+        }
+        self.initialized_fold_courses.insert(course.id);
+
+        let today = CivilDate::today_utc();
+        let current_ids: Vec<u64> = sections
+            .iter()
+            .filter(|section| {
+                dates::is_current_week_section(
+                    course.format.as_deref(),
+                    course.startdate,
+                    section.section_num,
+                    &section.name,
+                    today,
+                )
+            })
+            .map(|section| section.id)
+            .collect();
+
+        if current_ids.is_empty() {
+            return;
+        }
+
+        for section in sections {
+            if current_ids.contains(&section.id) {
+                self.collapsed_sections.remove(&section.id);
+            } else {
+                self.collapsed_sections.insert(section.id);
+            }
+        }
+
+        // Jump selection to the first current-week section so it is immediately in focus.
+        let first_current = current_ids[0];
+        let rows = self.outline_rows();
+        if let Some(pos) = rows.iter().position(|row| {
+            matches!(row, OutlineRow::Section { section_id, .. } if *section_id == first_current)
+        }) {
+            self.selected_row.select(Some(pos));
+        }
+    }
+
     fn outline_rows(&self) -> Vec<OutlineRow> {
-        let Some(course_id) = self.active_course_id() else {
+        let Some(course) = self.active_course() else {
             return Vec::new();
         };
-        let Some(sections) = self.sections.get(&course_id) else {
+        let Some(sections) = self.sections.get(&course.id) else {
             return Vec::new();
         };
 
+        let today = CivilDate::today_utc();
         let query = if self.focus == Focus::Content {
             self.filter_query.trim().to_ascii_lowercase()
         } else {
@@ -403,6 +465,13 @@ impl App {
             let module_ids: Vec<u64> = section.modules.iter().map(|m| m.id).collect();
             let done_count = self.local_state.done_count(&module_ids);
             let section_done = self.local_state.is_section_done(section.id, &module_ids);
+            let is_current_week = dates::is_current_week_section(
+                course.format.as_deref(),
+                course.startdate,
+                section.section_num,
+                &section.name,
+                today,
+            );
 
             let collapsed = query.is_empty() && self.collapsed_sections.contains(&section.id);
             rows.push(OutlineRow::Section {
@@ -411,6 +480,7 @@ impl App {
                 module_count: section.modules.len(),
                 done_count,
                 done: section_done,
+                is_current_week,
                 collapsed,
             });
 
@@ -455,7 +525,8 @@ impl App {
     fn on_course_changed(&mut self) {
         self.view = ContentView::Outline;
         self.selected_row = ListState::default();
-        if !self.outline_rows().is_empty() {
+        self.apply_initial_week_fold();
+        if self.selected_row.selected().is_none() && !self.outline_rows().is_empty() {
             self.selected_row.select(Some(0));
         }
         if let Some(course_id) = self.active_course_id() {
@@ -1082,6 +1153,7 @@ impl App {
                         module_count,
                         done_count,
                         done,
+                        is_current_week,
                         collapsed,
                         ..
                     } => {
@@ -1091,10 +1163,12 @@ impl App {
                             Style::new()
                                 .fg(chrome.muted)
                                 .add_modifier(Modifier::BOLD | Modifier::CROSSED_OUT)
+                        } else if *is_current_week {
+                            Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD)
                         } else {
                             Style::new().fg(chrome.text).add_modifier(Modifier::BOLD)
                         };
-                        let right_label = if *done && *module_count > 0 {
+                        let count_label = if *done && *module_count > 0 {
                             format!("{done_count}/{module_count} ✓")
                         } else if *done {
                             "✓".to_owned()
@@ -1103,7 +1177,12 @@ impl App {
                         } else {
                             format!("({module_count})")
                         };
-                        let right_style = if *done {
+                        let right_label = if *is_current_week {
+                            format!("this week  {count_label}")
+                        } else {
+                            count_label
+                        };
+                        let right_style = if *done || *is_current_week {
                             Style::new().fg(chrome.accent)
                         } else {
                             Style::new().fg(chrome.muted)

@@ -21,6 +21,9 @@ pub fn demo_data() -> DemoData {
             is_favourite: true,
             hidden: false,
             progress: Some(72.0),
+            format: Some("weeks".into()),
+            startdate: None,
+            enddate: None,
         },
         Course {
             id: 102,
@@ -31,6 +34,9 @@ pub fn demo_data() -> DemoData {
             is_favourite: true,
             hidden: false,
             progress: Some(55.0),
+            format: None,
+            startdate: None,
+            enddate: None,
         },
         Course {
             id: 103,
@@ -40,6 +46,9 @@ pub fn demo_data() -> DemoData {
             is_favourite: false,
             hidden: false,
             progress: Some(40.0),
+            format: None,
+            startdate: None,
+            enddate: None,
         },
         Course {
             id: 104,
@@ -49,6 +58,9 @@ pub fn demo_data() -> DemoData {
             is_favourite: false,
             hidden: false,
             progress: None,
+            format: None,
+            startdate: None,
+            enddate: None,
         },
     ];
 
@@ -96,7 +108,7 @@ pub fn demo_data() -> DemoData {
             Section {
                 id: 1011,
                 section_num: 1,
-                name: "Week 1 — Asymptotics & Divide and Conquer".into(),
+                name: "30 November - 6 December — Asymptotics & Divide and Conquer".into(),
                 summary: String::new(),
                 modules: vec![
                     Module {
@@ -166,7 +178,7 @@ pub fn demo_data() -> DemoData {
             Section {
                 id: 1012,
                 section_num: 2,
-                name: "Week 2 — Dynamic Programming".into(),
+                name: "7 December - 13 December — Dynamic Programming".into(),
                 summary: String::new(),
                 modules: vec![
                     Module {

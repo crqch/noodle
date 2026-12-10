@@ -13,6 +13,12 @@ pub struct Course {
     pub hidden: bool,
     #[serde(default)]
     pub progress: Option<f64>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub startdate: Option<i64>,
+    #[serde(default)]
+    pub enddate: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

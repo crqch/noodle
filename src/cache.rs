@@ -102,6 +102,9 @@ mod tests {
             is_favourite: true,
             hidden: false,
             progress: None,
+            format: None,
+            startdate: None,
+            enddate: None,
         }]);
         cache.save_to(&path).unwrap();
 

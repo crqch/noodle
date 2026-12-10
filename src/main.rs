@@ -1,6 +1,7 @@
 mod appearance;
 mod cache;
 mod config;
+mod dates;
 mod fake;
 mod model;
 mod moodle;

@@ -1,0 +1,413 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SECONDS_PER_DAY: i64 = 86_400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CivilDate {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+}
+
+impl CivilDate {
+    pub fn today_utc() -> Self {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        Self::from_unix_secs(secs)
+    }
+
+    pub fn from_unix_secs(secs: i64) -> Self {
+        let days = secs.div_euclid(SECONDS_PER_DAY);
+        civil_from_days(days)
+    }
+
+    pub fn to_days(self) -> i64 {
+        days_from_civil(self.year, self.month, self.day)
+    }
+}
+
+/// Returns true if a section corresponds to the current week, either via Moodle's
+/// weekly course format (`course_format == Some("weeks")` + `course_startdate`) or
+/// by parsing a date / date range from the section's title.
+pub fn is_current_week_section(
+    course_format: Option<&str>,
+    course_startdate: Option<i64>,
+    section_num: u32,
+    section_name: &str,
+    today: CivilDate,
+) -> bool {
+    if course_format == Some("weeks")
+        && section_num >= 1
+        && let Some(start_ts) = course_startdate
+        && start_ts > 0
+    {
+        let start_day = CivilDate::from_unix_secs(start_ts).to_days();
+        let week_start = start_day + i64::from(section_num - 1) * 7;
+        let week_end = week_start + 6;
+        let today_day = today.to_days();
+        if today_day >= week_start && today_day <= week_end {
+            return true;
+        }
+    }
+
+    if let Some((start_day, end_day)) = parse_section_date_range(section_name, today) {
+        let today_day = today.to_days();
+        return today_day >= start_day && today_day <= end_day;
+    }
+
+    false
+}
+
+/// Attempts to parse a date or date range from a Moodle section name.
+/// Supports:
+/// - ISO dates: `2026-12-07`, `2026-12-07 - 2026-12-13`
+/// - Dotted dates: `7.12`, `07.12 - 13.12`, `07.12.2026 - 13.12.2026`
+/// - English or Polish month names: `7 December - 13 December`, `7 grudnia - 13 grudnia`,
+///   `30 Nov - 6 Dec`, `7 gru - 13 gru`
+pub fn parse_section_date_range(name: &str, today: CivilDate) -> Option<(i64, i64)> {
+    let dates = extract_dates(name, today.year);
+    match dates.as_slice() {
+        [] => None,
+        [single] => {
+            let start = single.to_days();
+            // A single dated section represents that 7-day week starting on `single`.
+            Some((start, start + 6))
+        }
+        [first, second, ..] => {
+            let mut start = *first;
+            let mut end = *second;
+            // Handle year wraparound like "29 December - 4 January" when year was inferred.
+            if end.to_days() < start.to_days() {
+                if today.month == 1 && start.month == 12 {
+                    start.year -= 1;
+                } else {
+                    end.year += 1;
+                }
+            }
+            Some((start.to_days(), end.to_days()))
+        }
+    }
+}
+
+fn extract_dates(text: &str, default_year: i32) -> Vec<CivilDate> {
+    let mut found = Vec::new();
+    let tokens: Vec<&str> = text
+        .split(|ch: char| {
+            ch.is_whitespace() || matches!(ch, ',' | ';' | '(' | ')' | '[' | ']' | '–' | '—')
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+
+        // 1. ISO date: YYYY-MM-DD
+        if let Some(date) = parse_iso_date(token) {
+            found.push(date);
+            i += 1;
+            continue;
+        }
+
+        // 2. Numeric dotted/slashed date: DD.MM.YYYY, DD.MM, DD/MM/YYYY, DD/MM
+        // Also handle compact range without spaces like "07.12-13.12"
+        if token.contains('-') && !token.starts_with('-') {
+            let parts: Vec<&str> = token.split('-').filter(|p| !p.is_empty()).collect();
+            if parts.len() == 2
+                && let (Some(a), Some(b)) = (
+                    parse_numeric_date(parts[0], default_year),
+                    parse_numeric_date(parts[1], default_year),
+                )
+            {
+                found.push(a);
+                found.push(b);
+                i += 1;
+                continue;
+            }
+        }
+
+        if let Some(date) = parse_numeric_date(token, default_year) {
+            found.push(date);
+            i += 1;
+            continue;
+        }
+
+        // 3. Day + Month (+ optional Year), e.g. "7 grudnia" or "7 December 2026"
+        if let Some(day) = parse_day(token)
+            && i + 1 < tokens.len()
+            && let Some(month) = parse_month_name(tokens[i + 1])
+        {
+            let (year, advance) = if i + 2 < tokens.len() {
+                if let Some(y) = parse_year(tokens[i + 2]) {
+                    (y, 3)
+                } else {
+                    (default_year, 2)
+                }
+            } else {
+                (default_year, 2)
+            };
+            if is_valid_date(year, month, day) {
+                found.push(CivilDate { year, month, day });
+                i += advance;
+                continue;
+            }
+        }
+
+        // 4. Month + Day (+ optional Year), e.g. "Dec 7" or "December 7 2026"
+        if let Some(month) = parse_month_name(token)
+            && i + 1 < tokens.len()
+            && let Some(day) = parse_day(tokens[i + 1])
+        {
+            let (year, advance) = if i + 2 < tokens.len() {
+                if let Some(y) = parse_year(tokens[i + 2]) {
+                    (y, 3)
+                } else {
+                    (default_year, 2)
+                }
+            } else {
+                (default_year, 2)
+            };
+            if is_valid_date(year, month, day) {
+                found.push(CivilDate { year, month, day });
+                i += advance;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    found
+}
+
+fn parse_iso_date(token: &str) -> Option<CivilDate> {
+    let trimmed = token.trim_end_matches('.');
+    let mut parts = trimmed.split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u8 = parts.next()?.parse().ok()?;
+    let day: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1970..=2100).contains(&year) || !is_valid_date(year, month, day)
+    {
+        return None;
+    }
+    Some(CivilDate { year, month, day })
+}
+
+fn parse_numeric_date(token: &str, default_year: i32) -> Option<CivilDate> {
+    let trimmed = token.trim_end_matches('.');
+    let sep = if trimmed.contains('.') {
+        '.'
+    } else if trimmed.contains('/') {
+        '/'
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = trimmed.split(sep).collect();
+    match parts.as_slice() {
+        [d, m] => {
+            let day: u8 = d.parse().ok()?;
+            let month: u8 = m.parse().ok()?;
+            is_valid_date(default_year, month, day).then_some(CivilDate {
+                year: default_year,
+                month,
+                day,
+            })
+        }
+        [d, m, y] => {
+            let day: u8 = d.parse().ok()?;
+            let month: u8 = m.parse().ok()?;
+            let year = parse_year(y)?;
+            is_valid_date(year, month, day).then_some(CivilDate { year, month, day })
+        }
+        _ => None,
+    }
+}
+
+fn parse_day(token: &str) -> Option<u8> {
+    let cleaned = token.trim_end_matches('.');
+    let day: u8 = cleaned.parse().ok()?;
+    (1..=31).contains(&day).then_some(day)
+}
+
+fn parse_year(token: &str) -> Option<i32> {
+    let cleaned = token.trim_end_matches('.');
+    if cleaned.len() != 4 {
+        return None;
+    }
+    let year: i32 = cleaned.parse().ok()?;
+    (1970..=2100).contains(&year).then_some(year)
+}
+
+fn parse_month_name(token: &str) -> Option<u8> {
+    let lower = token.trim_end_matches('.').to_lowercase();
+    match lower.as_str() {
+        "jan" | "january" | "sty" | "styczeń" | "styczen" | "stycznia" => Some(1),
+        "feb" | "february" | "lut" | "luty" | "lutego" => Some(2),
+        "mar" | "march" | "marzec" | "marca" => Some(3),
+        "apr" | "april" | "kwi" | "kwiecień" | "kwiecien" | "kwietnia" => Some(4),
+        "may" | "maj" | "maja" => Some(5),
+        "jun" | "june" | "cze" | "czerwiec" | "czerwca" => Some(6),
+        "jul" | "july" | "lip" | "lipiec" | "lipca" => Some(7),
+        "aug" | "august" | "sie" | "sierpień" | "sierpien" | "sierpnia" => Some(8),
+        "sep" | "sept" | "september" | "wrz" | "wrzesień" | "wrzesien" | "września"
+        | "wrzesnia" => Some(9),
+        "oct" | "october" | "paź" | "paz" | "październik" | "pazdziernik" | "października"
+        | "pazdziernika" => Some(10),
+        "nov" | "november" | "lis" | "listopad" | "listopada" => Some(11),
+        "dec" | "december" | "gru" | "grudzień" | "grudzien" | "grudnia" => Some(12),
+        _ => None,
+    }
+}
+
+fn is_valid_date(year: i32, month: u8, day: u8) -> bool {
+    if !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => return false,
+    };
+    day <= max_day
+}
+
+/// Howard Hinnant's algorithm: days since 1970-01-01 to civil date.
+fn civil_from_days(z: i64) -> CivilDate {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    CivilDate {
+        year,
+        month: m as u8,
+        day: d as u8,
+    }
+}
+
+/// Howard Hinnant's algorithm: civil date to days since 1970-01-01.
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_date_roundtrip() {
+        let date = CivilDate {
+            year: 2026,
+            month: 12,
+            day: 10,
+        };
+        assert_eq!(civil_from_days(date.to_days()), date);
+    }
+
+    #[test]
+    fn detects_polish_and_english_date_ranges() {
+        let today = CivilDate {
+            year: 2026,
+            month: 12,
+            day: 10,
+        };
+        assert!(is_current_week_section(
+            None,
+            None,
+            1,
+            "7 grudnia - 13 grudnia",
+            today
+        ));
+        assert!(is_current_week_section(
+            None,
+            None,
+            1,
+            "7 December - 13 December",
+            today
+        ));
+        assert!(!is_current_week_section(
+            None,
+            None,
+            1,
+            "30 listopada - 6 grudnia",
+            today
+        ));
+    }
+
+    #[test]
+    fn detects_numeric_and_iso_dates() {
+        let today = CivilDate {
+            year: 2026,
+            month: 12,
+            day: 10,
+        };
+        assert!(is_current_week_section(
+            None,
+            None,
+            2,
+            "Wykład 9 (07.12 - 13.12)",
+            today
+        ));
+        assert!(is_current_week_section(
+            None,
+            None,
+            2,
+            "Week 10 — 2026-12-07",
+            today
+        ));
+        assert!(!is_current_week_section(
+            None,
+            None,
+            2,
+            "Week 1 — 2026-10-05",
+            today
+        ));
+    }
+
+    #[test]
+    fn detects_moodle_weekly_course_format() {
+        let start = CivilDate {
+            year: 2026,
+            month: 12,
+            day: 7,
+        };
+        let start_ts = start.to_days() * SECONDS_PER_DAY;
+        let today = CivilDate {
+            year: 2026,
+            month: 12,
+            day: 10,
+        };
+        assert!(is_current_week_section(
+            Some("weeks"),
+            Some(start_ts),
+            1,
+            "Week 1",
+            today
+        ));
+        assert!(!is_current_week_section(
+            Some("weeks"),
+            Some(start_ts),
+            2,
+            "Week 2",
+            today
+        ));
+    }
+}

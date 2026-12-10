@@ -171,6 +171,12 @@ struct RawCourse {
     hidden: Option<bool>,
     #[serde(default)]
     progress: Option<f64>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    startdate: Option<i64>,
+    #[serde(default)]
+    enddate: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,6 +247,9 @@ fn parse_courses(raw: Vec<RawCourse>) -> Vec<Course> {
                 is_favourite: c.isfavourite.unwrap_or(false),
                 hidden: c.hidden.unwrap_or(false),
                 progress: c.progress,
+                format: c.format,
+                startdate: c.startdate,
+                enddate: c.enddate,
             }
         })
         .collect();
