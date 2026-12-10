@@ -804,6 +804,19 @@ impl App {
     }
 
     fn open_local_entry(&mut self, section_id: u64, section_name: String, entry: &LocalEntry) {
+        if state::is_typst_or_latex(&entry.path) {
+            self.open_or_link_companion_pdf(section_id, entry.id, false);
+            return;
+        }
+        self.preview_or_open_local_file(section_id, section_name, entry);
+    }
+
+    fn preview_or_open_local_file(
+        &mut self,
+        section_id: u64,
+        section_name: String,
+        entry: &LocalEntry,
+    ) {
         let expanded = paths::expand_tilde(&entry.path);
         if !expanded.exists() {
             self.status = format!("File not found: {}", expanded.display());
@@ -1738,6 +1751,17 @@ impl App {
                 }) = self.selected_row.selected().and_then(|idx| rows.get(idx))
                 {
                     self.open_or_link_companion_pdf(*section_id, entry.id, true);
+                }
+            }
+            KeyCode::Char('v') if count > 0 => {
+                if let Some(OutlineRow::LocalFile {
+                    section_id,
+                    section_name,
+                    entry,
+                    ..
+                }) = self.selected_row.selected().and_then(|idx| rows.get(idx))
+                {
+                    self.preview_or_open_local_file(*section_id, section_name.clone(), entry);
                 }
             }
             KeyCode::Char('e') if count > 0 => {
