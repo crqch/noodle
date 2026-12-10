@@ -141,12 +141,6 @@ enum OutlineRow {
         is_current_week: bool,
         collapsed: bool,
     },
-    SummaryLine {
-        section_id: u64,
-        section_name: String,
-        full_summary: String,
-        line: String,
-    },
     Module {
         section_id: u64,
         section_name: String,
@@ -1336,32 +1330,6 @@ impl App {
             });
 
             if !collapsed {
-                if !section.summary.trim().is_empty() {
-                    const MAX_PREVIEW_LINES: usize = 6;
-                    let summary_lines: Vec<&str> = section
-                        .summary
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .collect();
-                    let truncated = summary_lines.len() > MAX_PREVIEW_LINES;
-                    for line in summary_lines.iter().take(MAX_PREVIEW_LINES) {
-                        rows.push(OutlineRow::SummaryLine {
-                            section_id: section.id,
-                            section_name: section.name.clone(),
-                            full_summary: section.summary.clone(),
-                            line: (*line).to_owned(),
-                        });
-                    }
-                    if truncated {
-                        rows.push(OutlineRow::SummaryLine {
-                            section_id: section.id,
-                            section_name: section.name.clone(),
-                            full_summary: section.summary.clone(),
-                            line: "… (Enter to read full description)".to_owned(),
-                        });
-                    }
-                }
                 let modules_to_show = if !query.is_empty() && !matching_modules.is_empty() {
                     matching_modules
                 } else if query.is_empty() || section_matches {
@@ -2364,13 +2332,46 @@ impl App {
             }
             KeyCode::Char(' ') if count > 0 => {
                 if let Some(row) = self.selected_row.selected().and_then(|idx| rows.get(idx)) {
-                    let section_id = match row {
-                        OutlineRow::Section { section_id, .. }
-                        | OutlineRow::SummaryLine { section_id, .. }
-                        | OutlineRow::Module { section_id, .. }
-                        | OutlineRow::LocalFile { section_id, .. } => *section_id,
-                    };
-                    self.toggle_section(section_id);
+                    match row {
+                        OutlineRow::Section {
+                            section_id,
+                            module_count,
+                            ..
+                        } => {
+                            if *module_count > 0 {
+                                self.toggle_section(*section_id);
+                            }
+                        }
+                        OutlineRow::Module { section_id, .. }
+                        | OutlineRow::LocalFile { section_id, .. } => {
+                            self.toggle_section(*section_id);
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('i') if count > 0 => {
+                if let Some(OutlineRow::Section {
+                    section_id,
+                    name,
+                    summary,
+                    ..
+                }) = self.selected_row.selected().and_then(|idx| rows.get(idx))
+                {
+                    if summary.trim().is_empty() {
+                        self.status = "No description for this section".into();
+                    } else {
+                        self.view = ContentView::TextPreview {
+                            section_id: *section_id,
+                            section_name: name.clone(),
+                            module: None,
+                            local_entry_id: None,
+                            selected_file: 0,
+                            filename: name.clone(),
+                            path: PathBuf::new(),
+                            content: summary.clone(),
+                            scroll: 0,
+                        };
+                    }
                 }
             }
             KeyCode::Char('a') if count > 0 => {
@@ -2379,12 +2380,7 @@ impl App {
                         OutlineRow::Section {
                             section_id, name, ..
                         } => (*section_id, name.clone()),
-                        OutlineRow::SummaryLine {
-                            section_id,
-                            section_name,
-                            ..
-                        }
-                        | OutlineRow::Module {
+                        OutlineRow::Module {
                             section_id,
                             section_name,
                             ..
@@ -2430,16 +2426,6 @@ impl App {
                 if let Some(row) = self.selected_row.selected().and_then(|idx| rows.get(idx)) {
                     let links = match row {
                         OutlineRow::Section { summary, .. } => moodle::extract_links(summary),
-                        OutlineRow::SummaryLine {
-                            line, full_summary, ..
-                        } => {
-                            let line_links = moodle::extract_links(line);
-                            if line_links.is_empty() {
-                                moodle::extract_links(full_summary)
-                            } else {
-                                line_links
-                            }
-                        }
                         OutlineRow::Module { module, .. } => {
                             let mut text = String::new();
                             if let Some(d) = &module.description {
@@ -2534,13 +2520,6 @@ impl App {
                         } => {
                             self.toggle_section_done(*section_id, name);
                         }
-                        OutlineRow::SummaryLine {
-                            section_id,
-                            section_name,
-                            ..
-                        } => {
-                            self.toggle_section_done(*section_id, section_name);
-                        }
                         OutlineRow::Module {
                             section_id, module, ..
                         } => {
@@ -2562,14 +2541,6 @@ impl App {
                         } => {
                             let jobs = self.section_download_jobs(*section_id, name);
                             self.download_batch(jobs, name.clone());
-                        }
-                        OutlineRow::SummaryLine {
-                            section_id,
-                            section_name,
-                            ..
-                        } => {
-                            let jobs = self.section_download_jobs(*section_id, section_name);
-                            self.download_batch(jobs, section_name.clone());
                         }
                         OutlineRow::Module {
                             section_id,
@@ -2626,24 +2597,6 @@ impl App {
                             } else {
                                 self.toggle_section(*section_id);
                             }
-                        }
-                        OutlineRow::SummaryLine {
-                            section_id,
-                            section_name,
-                            full_summary,
-                            ..
-                        } => {
-                            self.view = ContentView::TextPreview {
-                                section_id: *section_id,
-                                section_name: section_name.clone(),
-                                module: None,
-                                local_entry_id: None,
-                                selected_file: 0,
-                                filename: section_name.clone(),
-                                path: PathBuf::new(),
-                                content: full_summary.clone(),
-                                scroll: 0,
-                            };
                         }
                         OutlineRow::Module {
                             section_id,
@@ -3311,6 +3264,7 @@ impl App {
                 match row {
                     OutlineRow::Section {
                         name,
+                        summary,
                         module_count,
                         done_count,
                         done,
@@ -3318,8 +3272,19 @@ impl App {
                         collapsed,
                         ..
                     } => {
-                        let arrow = if *collapsed { "▸" } else { "▾" };
-                        let check = if *done { "✓ " } else { "" };
+                        let is_description_only = *module_count == 0 && !summary.trim().is_empty();
+                        let prefix = if is_description_only {
+                            if *done { "✓ " } else { "  " }
+                        } else {
+                            let arrow = if *collapsed { "▸" } else { "▾" };
+                            if *done {
+                                if *collapsed { "▸ ✓ " } else { "▾ ✓ " }
+                            } else if arrow == "▸" {
+                                "▸ "
+                            } else {
+                                "▾ "
+                            }
+                        };
                         let title_style = if *done {
                             Style::new()
                                 .fg(chrome.muted)
@@ -3329,7 +3294,13 @@ impl App {
                         } else {
                             Style::new().fg(chrome.text).add_modifier(Modifier::BOLD)
                         };
-                        let count_label = if *done && *module_count > 0 {
+                        let count_label = if is_description_only {
+                            if *done {
+                                "info ✓".to_owned()
+                            } else {
+                                "info".to_owned()
+                            }
+                        } else if *done && *module_count > 0 {
                             format!("{done_count}/{module_count} ✓")
                         } else if *done {
                             "✓".to_owned()
@@ -3351,7 +3322,7 @@ impl App {
                         let line = right_aligned_line(
                             vec![
                                 Span::styled(
-                                    format!("{arrow} {check}"),
+                                    prefix,
                                     Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
                                 ),
                                 Span::styled(name.clone(), title_style),
@@ -3360,16 +3331,6 @@ impl App {
                             row_width,
                         );
                         ListItem::new(line).style(style)
-                    }
-                    OutlineRow::SummaryLine { line, .. } => {
-                        let mut spans = vec![
-                            Span::raw("    "),
-                            Span::styled("│ ", Style::new().fg(chrome.border)),
-                        ];
-                        spans.extend(
-                            styled_text_line(line, Style::new().fg(chrome.muted), chrome).spans,
-                        );
-                        ListItem::new(Line::from(spans)).style(style)
                     }
                     OutlineRow::Module { module, done, .. } => {
                         let meta = module_summary_suffix(module);
