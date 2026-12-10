@@ -263,6 +263,7 @@ pub struct App {
     pending_editor: Option<PathBuf>,
     status: String,
     courses_area: Rect,
+    course_search_area: Rect,
     content_area: Rect,
     pointer: Option<Position>,
     should_quit: bool,
@@ -308,6 +309,7 @@ impl App {
             pending_editor: None,
             status: "Offline demo mode (--fake)".into(),
             courses_area: Rect::default(),
+            course_search_area: Rect::default(),
             content_area: Rect::default(),
             pointer: None,
             should_quit: false,
@@ -384,6 +386,7 @@ impl App {
             pending_editor: None,
             status,
             courses_area: Rect::default(),
+            course_search_area: Rect::default(),
             content_area: Rect::default(),
             pointer: None,
             should_quit: false,
@@ -1584,6 +1587,35 @@ impl App {
                 }
                 KeyCode::Enter => {
                     self.filter_active = false;
+                    if self.focus == Focus::Courses {
+                        let rows = self.sidebar_rows();
+                        if let Some((idx, id)) =
+                            rows.iter().enumerate().find_map(|(i, row)| match row {
+                                SidebarRow::Course(c) => Some((i, c.id)),
+                                SidebarRow::YearGroup { .. } => None,
+                            })
+                        {
+                            self.selected_course.select(Some(idx));
+                            if self.active_course_id != Some(id) {
+                                self.active_course_id = Some(id);
+                                self.on_course_changed();
+                            }
+                        }
+                    }
+                }
+                KeyCode::Up => {
+                    self.filter_active = false;
+                    match self.focus {
+                        Focus::Courses => self.handle_courses_key(key),
+                        Focus::Content => self.handle_content_key(key),
+                    }
+                }
+                KeyCode::Down => {
+                    self.filter_active = false;
+                    match self.focus {
+                        Focus::Courses => self.handle_courses_key(key),
+                        Focus::Content => self.handle_content_key(key),
+                    }
                 }
                 KeyCode::Backspace => {
                     self.filter_query.pop();
@@ -3008,6 +3040,14 @@ impl App {
             return;
         }
 
+        if self.course_search_area.contains(pos) {
+            if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.focus = Focus::Courses;
+                self.filter_active = true;
+            }
+            return;
+        }
+
         if self.courses_area.contains(pos) {
             match event.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -3133,26 +3173,52 @@ impl App {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let list_area = if (self.filter_active || !self.filter_query.is_empty())
-            && self.focus == Focus::Courses
-        {
-            let [filter_rect, rest] =
-                Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
-            let cursor = if self.filter_active { "_" } else { "" };
-            let line = Line::from(vec![
-                Span::styled("/ ", Style::new().fg(chrome.accent)),
+        let [search_rect, list_area] =
+            Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
+        self.course_search_area = search_rect;
+        self.courses_area = list_area;
+
+        let is_searching = self.filter_active && self.focus == Focus::Courses;
+        let has_course_query = !self.filter_query.is_empty() && self.focus == Focus::Courses;
+        let search_line = if is_searching {
+            Line::from(vec![
                 Span::styled(
-                    format!("{}{}", self.filter_query, cursor),
+                    "/ ",
+                    Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}_", self.filter_query),
                     Style::new().fg(chrome.text),
                 ),
-            ]);
-            frame.render_widget(Paragraph::new(line).style(chrome.panel()), filter_rect);
-            rest
+            ])
+        } else if has_course_query {
+            right_aligned_line(
+                vec![
+                    Span::styled("/ ", Style::new().fg(chrome.accent)),
+                    Span::styled(self.filter_query.clone(), Style::new().fg(chrome.text)),
+                ],
+                Span::styled("Esc", Style::new().fg(chrome.muted)),
+                usize::from(search_rect.width).saturating_sub(1),
+            )
         } else {
-            inner
+            Line::from(vec![
+                Span::styled("/ ", Style::new().fg(chrome.accent)),
+                Span::styled("Search courses…", Style::new().fg(chrome.muted)),
+            ])
         };
-
-        self.courses_area = list_area;
+        let search_block = Block::new()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::new().fg(if is_searching {
+                chrome.accent
+            } else {
+                chrome.border
+            }))
+            .style(if is_searching {
+                chrome.selection()
+            } else {
+                chrome.panel()
+            });
+        frame.render_widget(Paragraph::new(search_line).block(search_block), search_rect);
 
         let hovered = self.pointer.and_then(|pos| {
             list_area
