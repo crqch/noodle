@@ -3446,7 +3446,7 @@ impl App {
                 let header = right_aligned_line(
                     vec![
                         Span::styled(
-                            "[IMG ] ",
+                            "[IMG] ",
                             Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
@@ -3771,11 +3771,12 @@ impl App {
                         } else {
                             Style::new().fg(chrome.accent)
                         };
+                        let badge_text = format!("{:<7}", format!("[{}]", module.badge()));
                         let line = right_aligned_line(
                             vec![
                                 Span::raw("  "),
                                 Span::styled(check, Style::new().fg(chrome.accent)),
-                                Span::styled(format!("[{}] ", module.badge()), badge_style),
+                                Span::styled(badge_text, badge_style),
                                 Span::styled(module.name.clone(), title_style),
                             ],
                             Span::styled(meta, Style::new().fg(chrome.muted)),
@@ -3816,7 +3817,7 @@ impl App {
                             vec![
                                 Span::raw("  "),
                                 Span::styled(check, Style::new().fg(chrome.accent)),
-                                Span::styled("[LOC ] ", badge_style),
+                                Span::styled("[LOC]  ", badge_style),
                                 Span::styled(entry.name.clone(), title_style),
                             ],
                             Span::styled(meta, meta_style),

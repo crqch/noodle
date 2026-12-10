@@ -63,7 +63,7 @@ impl ModuleKind {
     pub fn badge(&self) -> &str {
         match self {
             Self::Resource => "FILE",
-            Self::Folder => "DIR ",
+            Self::Folder => "DIR",
             Self::Url => "LINK",
             Self::Page => "PAGE",
             Self::Label => "NOTE",
@@ -154,21 +154,21 @@ impl Module {
         {
             let lower = first.filename.to_ascii_lowercase();
             if lower.ends_with(".pdf") {
-                return "PDF ";
+                return "PDF";
             }
             if lower.ends_with(".png")
                 || lower.ends_with(".jpg")
                 || lower.ends_with(".jpeg")
                 || lower.ends_with(".webp")
             {
-                return "IMG ";
+                return "IMG";
             }
             if lower.ends_with(".zip")
                 || lower.ends_with(".tar.gz")
                 || lower.ends_with(".tgz")
                 || lower.ends_with(".7z")
             {
-                return "ZIP ";
+                return "ZIP";
             }
             if lower.ends_with(".pptx") || lower.ends_with(".ppt") || lower.ends_with(".key") {
                 return "SLID";
