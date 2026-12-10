@@ -107,9 +107,9 @@ pub fn is_text_file(file: &ModuleFile) -> bool {
     }
     let lower = file.filename.to_ascii_lowercase();
     [
-        ".txt", ".md", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".py", ".ml", ".mli", ".hs",
-        ".java", ".js", ".ts", ".json", ".toml", ".yaml", ".yml", ".sh", ".csv", ".sql", ".tex",
-        ".html", ".htm", ".xml", ".css",
+        ".txt", ".md", ".typ", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".py", ".ml", ".mli",
+        ".hs", ".java", ".js", ".ts", ".json", ".toml", ".yaml", ".yml", ".sh", ".csv", ".sql",
+        ".tex", ".html", ".htm", ".xml", ".css",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))

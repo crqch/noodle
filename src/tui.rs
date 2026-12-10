@@ -1,8 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    env, fs,
     io::{self, IsTerminal, Stdout},
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use crossterm::{
@@ -20,7 +21,7 @@ use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use ratatui_image::{StatefulImage, picker::Picker};
 use tokio::sync::mpsc;
@@ -34,10 +35,10 @@ use crate::{
     fake::DemoData,
     model::{Course, Module, ModuleFile, ModuleKind, Section, format_bytes},
     moodle::{self, MoodleClient},
-    preview,
+    paths, preview,
     session::Session,
     settings::{Settings, SettingsAction},
-    state::LocalState,
+    state::{LocalEntry, LocalState},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,20 +60,28 @@ enum ContentView {
     ImagePreview {
         section_id: u64,
         section_name: String,
-        module: Module,
+        module: Option<Module>,
+        title: String,
         selected_file: usize,
         image: Box<preview::ImageState>,
     },
     TextPreview {
         section_id: u64,
         section_name: String,
-        module: Module,
+        module: Option<Module>,
         selected_file: usize,
         filename: String,
         path: PathBuf,
         content: String,
         scroll: u16,
     },
+}
+
+struct AddLocalModal {
+    section_id: u64,
+    section_name: String,
+    input: String,
+    hint: String,
 }
 
 #[derive(Clone)]
@@ -90,6 +99,12 @@ enum OutlineRow {
         section_id: u64,
         section_name: String,
         module: Module,
+        done: bool,
+    },
+    LocalFile {
+        section_id: u64,
+        section_name: String,
+        entry: LocalEntry,
         done: bool,
     },
 }
@@ -167,6 +182,8 @@ pub struct App {
     filter_active: bool,
     filter_query: String,
     settings: Option<Settings>,
+    add_local_modal: Option<AddLocalModal>,
+    pending_editor: Option<PathBuf>,
     status: String,
     courses_area: Rect,
     content_area: Rect,
@@ -203,6 +220,8 @@ impl App {
             filter_active: false,
             filter_query: String::new(),
             settings: None,
+            add_local_modal: None,
+            pending_editor: None,
             status: "Offline demo mode (--fake)".into(),
             courses_area: Rect::default(),
             content_area: Rect::default(),
@@ -269,6 +288,8 @@ impl App {
             filter_active: false,
             filter_query: String::new(),
             settings: None,
+            add_local_modal: None,
+            pending_editor: None,
             status,
             courses_area: Rect::default(),
             content_area: Rect::default(),
@@ -454,10 +475,12 @@ impl App {
                             }
                         }
                         OpenAfter::InlineImage => {
+                            let title = module.name.clone();
                             self.open_local_image(
                                 section_id,
                                 section_name,
-                                module,
+                                Some(module),
+                                title,
                                 selected_file,
                                 &path,
                             );
@@ -466,7 +489,7 @@ impl App {
                             self.open_local_text(
                                 section_id,
                                 section_name,
-                                module,
+                                Some(module),
                                 selected_file,
                                 filename,
                                 path,
@@ -568,13 +591,21 @@ impl App {
                     Err(err) => self.status = format!("xdg-open failed: {err}"),
                 },
                 OpenAfter::InlineImage => {
-                    self.open_local_image(section_id, section_name, module, selected_file, &dest);
+                    let title = module.name.clone();
+                    self.open_local_image(
+                        section_id,
+                        section_name,
+                        Some(module),
+                        title,
+                        selected_file,
+                        &dest,
+                    );
                 }
                 OpenAfter::InlineText => {
                     self.open_local_text(
                         section_id,
                         section_name,
-                        module,
+                        Some(module),
                         selected_file,
                         file.filename,
                         dest,
@@ -681,7 +712,8 @@ impl App {
         &mut self,
         section_id: u64,
         section_name: String,
-        module: Module,
+        module: Option<Module>,
+        title: String,
         selected_file: usize,
         path: &Path,
     ) {
@@ -700,6 +732,7 @@ impl App {
                     section_id,
                     section_name,
                     module,
+                    title,
                     selected_file,
                     image: Box::new(image),
                 };
@@ -715,7 +748,7 @@ impl App {
         &mut self,
         section_id: u64,
         section_name: String,
-        module: Module,
+        module: Option<Module>,
         selected_file: usize,
         filename: String,
         path: PathBuf,
@@ -729,7 +762,7 @@ impl App {
                 } else {
                     raw
                 };
-                self.status = format!("Previewing {filename} — press o to open externally");
+                self.status = format!("Previewing {filename} — e Edit  o External");
                 self.view = ContentView::TextPreview {
                     section_id,
                     section_name,
@@ -746,6 +779,50 @@ impl App {
                 self.status = format!("Opened {filename}");
             }
         }
+    }
+
+    fn open_local_entry(&mut self, section_id: u64, section_name: String, entry: &LocalEntry) {
+        let expanded = paths::expand_tilde(&entry.path);
+        if !expanded.exists() {
+            self.status = format!("File not found: {}", expanded.display());
+            return;
+        }
+        let probe = ModuleFile {
+            filename: entry.name.clone(),
+            filepath: String::new(),
+            filesize: 0,
+            fileurl: String::new(),
+            timemodified: None,
+            mimetype: None,
+        };
+        if downloads::is_image_file(&probe) {
+            self.open_local_image(
+                section_id,
+                section_name,
+                None,
+                entry.name.clone(),
+                0,
+                &expanded,
+            );
+        } else if downloads::is_text_file(&probe) {
+            self.open_local_text(
+                section_id,
+                section_name,
+                None,
+                0,
+                entry.name.clone(),
+                expanded,
+            );
+        } else {
+            match downloads::open_with_xdg(&expanded.to_string_lossy()) {
+                Ok(()) => self.status = format!("Opened {}", entry.name),
+                Err(err) => self.status = format!("xdg-open failed: {err}"),
+            }
+        }
+    }
+
+    fn take_pending_editor(&mut self) -> Option<PathBuf> {
+        self.pending_editor.take()
     }
 
     fn preferred_open_mode(file: &ModuleFile) -> OpenAfter {
@@ -892,15 +969,29 @@ impl App {
                     .collect()
             };
 
+            let local_entries = self.local_state.local_entries(section.id);
+            let matching_locals: Vec<&LocalEntry> = if query.is_empty() {
+                local_entries.iter().collect()
+            } else {
+                local_entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.name.to_ascii_lowercase().contains(&query)
+                            || entry.path.to_ascii_lowercase().contains(&query)
+                    })
+                    .collect()
+            };
+
             let section_matches =
                 query.is_empty() || section.name.to_ascii_lowercase().contains(&query);
-            if !section_matches && matching_modules.is_empty() {
+            if !section_matches && matching_modules.is_empty() && matching_locals.is_empty() {
                 continue;
             }
 
-            let module_ids: Vec<u64> = section.modules.iter().map(|m| m.id).collect();
-            let done_count = self.local_state.done_count(&module_ids);
-            let section_done = self.local_state.is_section_done(section.id, &module_ids);
+            let mut item_ids: Vec<u64> = section.modules.iter().map(|m| m.id).collect();
+            item_ids.extend(local_entries.iter().map(|e| e.id));
+            let done_count = self.local_state.done_count(&item_ids);
+            let section_done = self.local_state.is_section_done(section.id, &item_ids);
             let is_current_week = dates::is_current_week_section(
                 course.format.as_deref(),
                 course.startdate,
@@ -913,7 +1004,7 @@ impl App {
             rows.push(OutlineRow::Section {
                 section_id: section.id,
                 name: section.name.clone(),
-                module_count: section.modules.len(),
+                module_count: item_ids.len(),
                 done_count,
                 done: section_done,
                 is_current_week,
@@ -923,8 +1014,10 @@ impl App {
             if !collapsed {
                 let modules_to_show = if !query.is_empty() && !matching_modules.is_empty() {
                     matching_modules
-                } else {
+                } else if query.is_empty() || section_matches {
                     section.modules.iter().collect()
+                } else {
+                    Vec::new()
                 };
                 for module in modules_to_show {
                     let module_done = self.local_state.is_module_done(module.id);
@@ -933,6 +1026,22 @@ impl App {
                         section_name: section.name.clone(),
                         module: module.clone(),
                         done: module_done,
+                    });
+                }
+                let locals_to_show = if !query.is_empty() && !matching_locals.is_empty() {
+                    matching_locals
+                } else if query.is_empty() || section_matches {
+                    local_entries.iter().collect()
+                } else {
+                    Vec::new()
+                };
+                for entry in locals_to_show {
+                    let entry_done = self.local_state.is_module_done(entry.id);
+                    rows.push(OutlineRow::LocalFile {
+                        section_id: section.id,
+                        section_name: section.name.clone(),
+                        entry: entry.clone(),
+                        done: entry_done,
                     });
                 }
             }
@@ -977,6 +1086,11 @@ impl App {
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.should_quit = true;
+            return;
+        }
+
+        if self.add_local_modal.is_some() {
+            self.handle_add_local_key(key);
             return;
         }
 
@@ -1110,6 +1224,55 @@ impl App {
         }
     }
 
+    fn handle_add_local_key(&mut self, key: KeyEvent) {
+        let Some(modal) = &mut self.add_local_modal else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.add_local_modal = None;
+            }
+            KeyCode::Tab => {
+                complete_local_path(&mut modal.input, &mut modal.hint);
+            }
+            KeyCode::Backspace => {
+                modal.input.pop();
+                modal.hint.clear();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                modal.input.clear();
+                modal.hint.clear();
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                modal.input.push(ch);
+                modal.hint.clear();
+            }
+            KeyCode::Enter => {
+                let raw = modal.input.trim().to_owned();
+                if raw.is_empty() {
+                    modal.hint = "Enter a file path (Tab completes paths)".into();
+                    return;
+                }
+                let expanded = paths::expand_tilde(&raw);
+                if expanded.is_dir() {
+                    if !modal.input.ends_with('/') {
+                        modal.input.push('/');
+                    }
+                    complete_local_path(&mut modal.input, &mut modal.hint);
+                    return;
+                }
+                let section_id = modal.section_id;
+                let entry = self.local_state.add_local_entry(section_id, &raw, None);
+                self.collapsed_sections.remove(&section_id);
+                self.persist_local_state();
+                self.add_local_modal = None;
+                self.clamp_selections();
+                self.status = format!("Attached local file: {}", entry.name);
+            }
+            _ => {}
+        }
+    }
+
     fn handle_content_key(&mut self, key: KeyEvent) {
         if matches!(self.view, ContentView::ImagePreview { .. }) {
             match key.code {
@@ -1121,6 +1284,7 @@ impl App {
                         selected_file,
                         ..
                     } = std::mem::replace(&mut self.view, ContentView::Outline)
+                        && let Some(module) = module
                     {
                         self.view = ContentView::Detail {
                             section_id,
@@ -1161,6 +1325,7 @@ impl App {
                         selected_file,
                         ..
                     } = std::mem::replace(&mut self.view, ContentView::Outline)
+                        && let Some(module) = module
                     {
                         self.view = ContentView::Detail {
                             section_id,
@@ -1176,6 +1341,9 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
                 KeyCode::PageUp => *scroll = scroll.saturating_sub(12),
                 KeyCode::PageDown => *scroll = scroll.saturating_add(12),
+                KeyCode::Char('e') => {
+                    self.pending_editor = Some(path.clone());
+                }
                 KeyCode::Char('o') => {
                     let target = path.to_string_lossy().into_owned();
                     let name = filename.clone();
@@ -1329,9 +1497,69 @@ impl App {
                 if let Some(row) = self.selected_row.selected().and_then(|idx| rows.get(idx)) {
                     let section_id = match row {
                         OutlineRow::Section { section_id, .. }
-                        | OutlineRow::Module { section_id, .. } => *section_id,
+                        | OutlineRow::Module { section_id, .. }
+                        | OutlineRow::LocalFile { section_id, .. } => *section_id,
                     };
                     self.toggle_section(section_id);
+                }
+            }
+            KeyCode::Char('a') if count > 0 => {
+                if let Some(row) = self.selected_row.selected().and_then(|idx| rows.get(idx)) {
+                    let (section_id, section_name) = match row {
+                        OutlineRow::Section {
+                            section_id, name, ..
+                        } => (*section_id, name.clone()),
+                        OutlineRow::Module {
+                            section_id,
+                            section_name,
+                            ..
+                        }
+                        | OutlineRow::LocalFile {
+                            section_id,
+                            section_name,
+                            ..
+                        } => (*section_id, section_name.clone()),
+                    };
+                    let initial = self
+                        .local_state
+                        .last_local_dir
+                        .clone()
+                        .unwrap_or_else(|| "~/".into());
+                    self.add_local_modal = Some(AddLocalModal {
+                        section_id,
+                        section_name,
+                        input: initial,
+                        hint: "Tab to autocomplete paths, Enter to attach".into(),
+                    });
+                }
+            }
+            KeyCode::Char('e') if count > 0 => {
+                if let Some(OutlineRow::LocalFile { entry, .. }) =
+                    self.selected_row.selected().and_then(|idx| rows.get(idx))
+                {
+                    self.pending_editor = Some(paths::expand_tilde(&entry.path));
+                }
+            }
+            KeyCode::Char('o') if count > 0 => {
+                if let Some(OutlineRow::LocalFile { entry, .. }) =
+                    self.selected_row.selected().and_then(|idx| rows.get(idx))
+                {
+                    let expanded = paths::expand_tilde(&entry.path);
+                    match downloads::open_with_xdg(&expanded.to_string_lossy()) {
+                        Ok(()) => self.status = format!("Opened {}", entry.name),
+                        Err(err) => self.status = format!("xdg-open failed: {err}"),
+                    }
+                }
+            }
+            KeyCode::Delete | KeyCode::Backspace if count > 0 => {
+                if let Some(OutlineRow::LocalFile {
+                    section_id, entry, ..
+                }) = self.selected_row.selected().and_then(|idx| rows.get(idx))
+                    && self.local_state.remove_local_entry(*section_id, entry.id)
+                {
+                    self.persist_local_state();
+                    self.clamp_selections();
+                    self.status = format!("Removed local link: {}", entry.name);
                 }
             }
             KeyCode::Char('z') => {
@@ -1366,6 +1594,11 @@ impl App {
                             section_id, module, ..
                         } => {
                             self.toggle_module_done(*section_id, module.id, &module.name);
+                        }
+                        OutlineRow::LocalFile {
+                            section_id, entry, ..
+                        } => {
+                            self.toggle_module_done(*section_id, entry.id, &entry.name);
                         }
                     }
                 }
@@ -1403,6 +1636,9 @@ impl App {
                                 self.download_batch(jobs, module.name.clone());
                             }
                         }
+                        OutlineRow::LocalFile { entry, .. } => {
+                            self.status = format!("Already local: {}", entry.path);
+                        }
                     }
                 }
             }
@@ -1419,6 +1655,14 @@ impl App {
                             ..
                         } => {
                             self.open_module(*section_id, section_name.clone(), module.clone());
+                        }
+                        OutlineRow::LocalFile {
+                            section_id,
+                            section_name,
+                            entry,
+                            ..
+                        } => {
+                            self.open_local_entry(*section_id, section_name.clone(), entry);
                         }
                     }
                 }
@@ -1509,11 +1753,19 @@ impl App {
     }
 
     fn section_module_ids(&self, section_id: u64) -> Vec<u64> {
-        self.active_course_id()
+        let mut ids: Vec<u64> = self
+            .active_course_id()
             .and_then(|course_id| self.sections.get(&course_id))
             .and_then(|sections| sections.iter().find(|s| s.id == section_id))
             .map(|section| section.modules.iter().map(|m| m.id).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        ids.extend(
+            self.local_state
+                .local_entries(section_id)
+                .iter()
+                .map(|e| e.id),
+        );
+        ids
     }
 
     fn toggle_module_done(&mut self, section_id: u64, module_id: u64, name: &str) {
@@ -1552,6 +1804,10 @@ impl App {
     fn handle_mouse(&mut self, event: MouseEvent) {
         let pos = Position::new(event.column, event.row);
         self.pointer = Some(pos);
+
+        if self.add_local_modal.is_some() {
+            return;
+        }
 
         if self.settings.is_some() {
             let course_id = self.active_course_id();
@@ -1651,6 +1907,9 @@ impl App {
 
         if let Some(settings) = &mut self.settings {
             settings.render(frame, full, &self.config, course_id);
+        }
+        if let Some(modal) = &self.add_local_modal {
+            render_add_local_modal(frame, full, modal, chrome);
         }
     }
 
@@ -1764,7 +2023,7 @@ impl App {
         let active_course = self.active_course().cloned();
         let dl_base = self.config.resolved_download_dir().ok();
         match &mut self.view {
-            ContentView::ImagePreview { module, image, .. } => {
+            ContentView::ImagePreview { title, image, .. } => {
                 self.content_area = inner;
                 let [header_area, img_area] =
                     Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
@@ -1776,7 +2035,7 @@ impl App {
                             Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            module.name.clone(),
+                            title.clone(),
                             Style::new().fg(chrome.text).add_modifier(Modifier::BOLD),
                         ),
                     ],
@@ -1821,7 +2080,10 @@ impl App {
                             Style::new().fg(chrome.text).add_modifier(Modifier::BOLD),
                         ),
                     ],
-                    Span::styled("o External  Esc Back", Style::new().fg(chrome.muted)),
+                    Span::styled(
+                        "e Edit  o External  Esc Back",
+                        Style::new().fg(chrome.muted),
+                    ),
                     usize::from(header_area.width).saturating_sub(1),
                 );
                 frame.render_widget(
@@ -2007,6 +2269,37 @@ impl App {
                         );
                         ListItem::new(line).style(style)
                     }
+                    OutlineRow::LocalFile { entry, done, .. } => {
+                        let check = if *done { "✓ " } else { "  " };
+                        let title_style = if *done {
+                            Style::new()
+                                .fg(chrome.muted)
+                                .add_modifier(Modifier::CROSSED_OUT)
+                        } else {
+                            Style::new().fg(chrome.text)
+                        };
+                        let badge_style = if *done {
+                            Style::new().fg(chrome.muted)
+                        } else {
+                            Style::new().fg(chrome.accent)
+                        };
+                        let expanded = paths::expand_tilde(&entry.path);
+                        let meta = match fs::metadata(&expanded) {
+                            Ok(m) => format!("local · {}", format_bytes(m.len())),
+                            Err(_) => "local · missing".to_owned(),
+                        };
+                        let line = right_aligned_line(
+                            vec![
+                                Span::raw("  "),
+                                Span::styled(check, Style::new().fg(chrome.accent)),
+                                Span::styled("[LOC ] ", badge_style),
+                                Span::styled(entry.name.clone(), title_style),
+                            ],
+                            Span::styled(meta, Style::new().fg(chrome.muted)),
+                            row_width,
+                        );
+                        ListItem::new(line).style(style)
+                    }
                 }
             })
             .collect();
@@ -2029,14 +2322,16 @@ impl App {
             "↑↓ Select   ←→ Change   Enter Edit   Esc Close"
         } else if self.filter_active {
             "Type to filter   Enter Apply   Esc Clear"
+        } else if self.add_local_modal.is_some() {
+            "Tab Complete   Enter Attach   Ctrl+U Clear   Esc Cancel"
         } else if matches!(self.view, ContentView::ImagePreview { .. }) {
             "o Open externally   Esc/← Back   q Quit"
         } else if matches!(self.view, ContentView::TextPreview { .. }) {
-            "↑↓ Scroll   o Open externally   Esc/← Back   q Quit"
+            "↑↓ Scroll   e Edit ($EDITOR)   o Open externally   Esc/← Back   q Quit"
         } else if matches!(self.view, ContentView::Detail { .. }) {
             "↑↓ Move   Enter Open   o External   d Download   D All   x Done   Esc/← Back   q Quit"
         } else if self.focus == Focus::Content {
-            "↑↓ Move   Enter Open   d Download   Space Fold   x Done   r Refresh   / Filter   ← Courses   q Quit"
+            "↑↓ Move   Enter Open   a Add local   e Edit   d Download   x Done   Space Fold   ← Courses   q Quit"
         } else {
             "↑↓ Move   →/Enter Course   r Refresh   H Hidden   / Filter   t Settings   q Quit"
         };
@@ -2324,6 +2619,163 @@ impl Drop for TerminalGuard {
     }
 }
 
+fn render_add_local_modal(frame: &mut Frame, area: Rect, modal: &AddLocalModal, chrome: Chrome) {
+    let w = 74.min(area.width.saturating_sub(2)).max(28.min(area.width));
+    let h = 8.min(area.height.saturating_sub(2)).max(6.min(area.height));
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, popup);
+
+    let title = format!(" Attach local file — {} ", modal.section_name);
+    let block = Block::bordered()
+        .title(title)
+        .style(chrome.panel())
+        .border_style(Style::new().fg(chrome.accent));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let [input_rect, hint_rect, help_rect] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let line = Line::from(vec![
+        Span::styled("Path: ", Style::new().fg(chrome.accent)),
+        Span::styled(format!("{}_", modal.input), Style::new().fg(chrome.text)),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(chrome.panel()), input_rect);
+
+    frame.render_widget(
+        Paragraph::new(modal.hint.as_str())
+            .style(Style::new().fg(chrome.muted).bg(chrome.panel))
+            .wrap(Wrap { trim: true }),
+        hint_rect,
+    );
+
+    frame.render_widget(
+        Paragraph::new("Tab Complete   Enter Attach   Ctrl+U Clear   Esc Cancel")
+            .style(Style::new().fg(chrome.muted).bg(chrome.panel)),
+        help_rect,
+    );
+}
+
+fn complete_local_path(input: &mut String, hint: &mut String) {
+    let expanded = paths::expand_tilde(input);
+    let (dir, prefix) = if input.ends_with('/') {
+        (expanded, String::new())
+    } else {
+        let dir = expanded
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let prefix = expanded
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        (dir, prefix)
+    };
+
+    let Ok(entries) = fs::read_dir(&dir) else {
+        *hint = format!("Directory not found: {}", dir.display());
+        return;
+    };
+
+    let mut matches: Vec<(String, bool)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) && (!name.starts_with('.') || prefix.starts_with('.')) {
+                let is_dir = entry.file_type().ok().is_some_and(|ft| ft.is_dir());
+                Some((name, is_dir))
+            } else {
+                None
+            }
+        })
+        .collect();
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if matches.is_empty() {
+        *hint = "No matching files".into();
+        return;
+    }
+
+    let base_prefix = match input.rfind('/') {
+        Some(idx) => &input[..=idx],
+        None => "",
+    }
+    .to_owned();
+
+    if matches.len() == 1 {
+        let (name, is_dir) = &matches[0];
+        *input = format!("{base_prefix}{name}{}", if *is_dir { "/" } else { "" });
+        hint.clear();
+        return;
+    }
+
+    let common = longest_common_prefix(&matches);
+    if common.len() > prefix.len() {
+        *input = format!("{base_prefix}{common}");
+    }
+    let preview: Vec<String> = matches
+        .iter()
+        .take(5)
+        .map(|(n, is_dir)| if *is_dir { format!("{n}/") } else { n.clone() })
+        .collect();
+    let suffix = if matches.len() > 5 { " …" } else { "" };
+    *hint = format!("Matches: {}{suffix}", preview.join("  "));
+}
+
+fn longest_common_prefix(items: &[(String, bool)]) -> String {
+    let Some((first, _)) = items.first() else {
+        return String::new();
+    };
+    let mut prefix = first.clone();
+    for (item, _) in &items[1..] {
+        while !item.starts_with(&prefix) {
+            prefix.pop();
+        }
+    }
+    prefix
+}
+
+fn open_in_editor(guard: &mut TerminalGuard, path: &Path) -> Result<(), String> {
+    let editor = env::var("VISUAL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env::var("EDITOR").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "vi".into());
+
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        guard.terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    );
+    let _ = guard.terminal.show_cursor();
+
+    let status = Command::new(&editor).arg(path).status();
+
+    let _ = enable_raw_mode();
+    let _ = execute!(
+        guard.terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableMouseCapture
+    );
+    let _ = guard.terminal.clear();
+
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("{editor} exited with {s}")),
+        Err(err) => Err(format!("failed to launch {editor}: {err}")),
+    }
+}
+
 pub async fn run(mut app: App) -> Result<(), String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("noodle requires an interactive terminal".into());
@@ -2335,6 +2787,23 @@ pub async fn run(mut app: App) -> Result<(), String> {
     app.start_initial_refresh();
 
     loop {
+        if let Some(editor_path) = app.take_pending_editor() {
+            match open_in_editor(&mut guard, &editor_path) {
+                Ok(()) => {
+                    // Refresh inline text preview if we were viewing that file.
+                    if let ContentView::TextPreview { path, content, .. } = &mut app.view
+                        && *path == editor_path
+                        && let Ok(updated) = fs::read_to_string(&editor_path)
+                    {
+                        *content = updated;
+                    }
+                    app.status = format!("Returned from editor ({})", editor_path.display());
+                }
+                Err(err) => app.status = err,
+            }
+            events = EventStream::new();
+        }
+
         guard
             .terminal
             .draw(|frame| app.render(frame))
