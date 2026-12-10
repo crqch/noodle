@@ -38,7 +38,7 @@ use crate::{
     paths, preview,
     session::Session,
     settings::{Settings, SettingsAction},
-    state::{LocalEntry, LocalState},
+    state::{self, LocalEntry, LocalState},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,7 @@ enum ContentView {
         section_id: u64,
         section_name: String,
         module: Option<Module>,
+        local_entry_id: Option<u64>,
         selected_file: usize,
         filename: String,
         path: PathBuf,
@@ -77,9 +78,21 @@ enum ContentView {
     },
 }
 
+enum LocalModalMode {
+    AttachFile {
+        section_id: u64,
+        section_name: String,
+    },
+    AttachPdf {
+        section_id: u64,
+        entry_id: u64,
+        entry_name: String,
+        open_after: bool,
+    },
+}
+
 struct AddLocalModal {
-    section_id: u64,
-    section_name: String,
+    mode: LocalModalMode,
     input: String,
     hint: String,
 }
@@ -490,6 +503,7 @@ impl App {
                                 section_id,
                                 section_name,
                                 Some(module),
+                                None,
                                 selected_file,
                                 filename,
                                 path,
@@ -606,6 +620,7 @@ impl App {
                         section_id,
                         section_name,
                         Some(module),
+                        None,
                         selected_file,
                         file.filename,
                         dest,
@@ -744,11 +759,13 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_local_text(
         &mut self,
         section_id: u64,
         section_name: String,
         module: Option<Module>,
+        local_entry_id: Option<u64>,
         selected_file: usize,
         filename: String,
         path: PathBuf,
@@ -762,11 +779,16 @@ impl App {
                 } else {
                     raw
                 };
-                self.status = format!("Previewing {filename} — e Edit  o External");
+                self.status = if local_entry_id.is_some() {
+                    format!("Previewing {filename} — e Edit  p PDF  o External")
+                } else {
+                    format!("Previewing {filename} — e Edit  o External")
+                };
                 self.view = ContentView::TextPreview {
                     section_id,
                     section_name,
                     module,
+                    local_entry_id,
                     selected_file,
                     filename,
                     path,
@@ -809,6 +831,7 @@ impl App {
                 section_id,
                 section_name,
                 None,
+                Some(entry.id),
                 0,
                 entry.name.clone(),
                 expanded,
@@ -818,6 +841,87 @@ impl App {
                 Ok(()) => self.status = format!("Opened {}", entry.name),
                 Err(err) => self.status = format!("xdg-open failed: {err}"),
             }
+        }
+    }
+
+    fn open_or_link_companion_pdf(&mut self, section_id: u64, entry_id: u64, force_prompt: bool) {
+        let Some(entry) = self
+            .local_state
+            .local_entries(section_id)
+            .iter()
+            .find(|e| e.id == entry_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        if !force_prompt {
+            // 1. Try existing linked PDF.
+            if let Some(pdf_raw) = &entry.pdf_path {
+                let expanded = paths::expand_tilde(pdf_raw);
+                if expanded.is_file() {
+                    match downloads::open_with_xdg(&expanded.to_string_lossy()) {
+                        Ok(()) => self.status = format!("Opened PDF: {}", expanded.display()),
+                        Err(err) => self.status = format!("xdg-open failed: {err}"),
+                    }
+                    return;
+                }
+            }
+            // 2. Auto-detect sibling .pdf (e.g. compiled after attaching).
+            if let Some(detected) = state::detect_companion_pdf(&entry.path) {
+                self.local_state
+                    .set_local_pdf(section_id, entry_id, Some(detected.clone()));
+                self.persist_local_state();
+                let expanded = paths::expand_tilde(&detected);
+                match downloads::open_with_xdg(&expanded.to_string_lossy()) {
+                    Ok(()) => self.status = format!("Linked & opened PDF: {detected}"),
+                    Err(err) => self.status = format!("Linked {detected}, xdg-open failed: {err}"),
+                }
+                return;
+            }
+        }
+
+        // 3. Open modal to let user manually pick/edit the companion PDF.
+        let initial = entry.pdf_path.clone().unwrap_or_else(|| {
+            let expanded = paths::expand_tilde(&entry.path);
+            expanded
+                .parent()
+                .map(|p| format!("{}/", p.to_string_lossy().trim_end_matches('/')))
+                .unwrap_or_else(|| "~/".into())
+        });
+        let hint = if force_prompt {
+            "Tab to complete PDF path, Enter to save (leave empty to unlink)".into()
+        } else {
+            "No sibling .pdf found — pick a PDF manually (Tab completes)".into()
+        };
+        self.add_local_modal = Some(AddLocalModal {
+            mode: LocalModalMode::AttachPdf {
+                section_id,
+                entry_id,
+                entry_name: entry.name,
+                open_after: !force_prompt,
+            },
+            input: initial,
+            hint,
+        });
+    }
+
+    fn refresh_companion_pdf_for_path(&mut self, edited_path: &Path) {
+        let mut updated_name: Option<String> = None;
+        for entries in self.local_state.local_files.values_mut() {
+            for entry in entries.iter_mut() {
+                if entry.pdf_path.is_none()
+                    && paths::expand_tilde(&entry.path) == edited_path
+                    && let Some(pdf) = state::detect_companion_pdf(&entry.path)
+                {
+                    entry.pdf_path = Some(pdf);
+                    updated_name = Some(entry.name.clone());
+                }
+            }
+        }
+        if let Some(name) = updated_name {
+            self.persist_local_state();
+            self.status = format!("Auto-linked companion PDF for {name}");
         }
     }
 
@@ -1249,25 +1353,83 @@ impl App {
             }
             KeyCode::Enter => {
                 let raw = modal.input.trim().to_owned();
-                if raw.is_empty() {
-                    modal.hint = "Enter a file path (Tab completes paths)".into();
-                    return;
-                }
-                let expanded = paths::expand_tilde(&raw);
-                if expanded.is_dir() {
-                    if !modal.input.ends_with('/') {
-                        modal.input.push('/');
+                match &modal.mode {
+                    LocalModalMode::AttachFile { section_id, .. } => {
+                        if raw.is_empty() {
+                            modal.hint = "Enter a file path (Tab completes paths)".into();
+                            return;
+                        }
+                        let expanded = paths::expand_tilde(&raw);
+                        if expanded.is_dir() {
+                            if !modal.input.ends_with('/') {
+                                modal.input.push('/');
+                            }
+                            complete_local_path(&mut modal.input, &mut modal.hint);
+                            return;
+                        }
+                        let section_id = *section_id;
+                        let entry = self.local_state.add_local_entry(section_id, &raw, None);
+                        self.collapsed_sections.remove(&section_id);
+                        self.persist_local_state();
+                        self.add_local_modal = None;
+                        self.clamp_selections();
+                        if let Some(pdf) = &entry.pdf_path {
+                            let pdf_name = Path::new(pdf)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| pdf.clone());
+                            self.status =
+                                format!("Attached {} (+ linked {})", entry.name, pdf_name);
+                        } else if state::is_typst_or_latex(&entry.path) {
+                            self.status = format!(
+                                "Attached {} (no sibling PDF — press p to link one)",
+                                entry.name
+                            );
+                        } else {
+                            self.status = format!("Attached local file: {}", entry.name);
+                        }
                     }
-                    complete_local_path(&mut modal.input, &mut modal.hint);
-                    return;
+                    LocalModalMode::AttachPdf {
+                        section_id,
+                        entry_id,
+                        entry_name,
+                        open_after,
+                    } => {
+                        let section_id = *section_id;
+                        let entry_id = *entry_id;
+                        let entry_name = entry_name.clone();
+                        let open_after = *open_after;
+                        if raw.is_empty() {
+                            self.local_state.set_local_pdf(section_id, entry_id, None);
+                            self.persist_local_state();
+                            self.add_local_modal = None;
+                            self.status = format!("Unlinked companion PDF for {entry_name}");
+                            return;
+                        }
+                        let expanded = paths::expand_tilde(&raw);
+                        if expanded.is_dir() {
+                            if !modal.input.ends_with('/') {
+                                modal.input.push('/');
+                            }
+                            complete_local_path(&mut modal.input, &mut modal.hint);
+                            return;
+                        }
+                        self.local_state
+                            .set_local_pdf(section_id, entry_id, Some(raw.clone()));
+                        self.persist_local_state();
+                        self.add_local_modal = None;
+                        if open_after && expanded.is_file() {
+                            match downloads::open_with_xdg(&expanded.to_string_lossy()) {
+                                Ok(()) => self.status = format!("Linked & opened {raw}"),
+                                Err(err) => {
+                                    self.status = format!("Linked PDF, xdg-open failed: {err}")
+                                }
+                            }
+                        } else {
+                            self.status = format!("Linked PDF for {entry_name}: {raw}");
+                        }
+                    }
                 }
-                let section_id = modal.section_id;
-                let entry = self.local_state.add_local_entry(section_id, &raw, None);
-                self.collapsed_sections.remove(&section_id);
-                self.persist_local_state();
-                self.add_local_modal = None;
-                self.clamp_selections();
-                self.status = format!("Attached local file: {}", entry.name);
             }
             _ => {}
         }
@@ -1309,49 +1471,76 @@ impl App {
             return;
         }
 
-        if let ContentView::TextPreview {
-            scroll,
-            path,
-            filename,
-            ..
-        } = &mut self.view
-        {
-            match key.code {
-                KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
-                    if let ContentView::TextPreview {
-                        section_id,
-                        section_name,
-                        module,
-                        selected_file,
-                        ..
-                    } = std::mem::replace(&mut self.view, ContentView::Outline)
-                        && let Some(module) = module
-                    {
-                        self.view = ContentView::Detail {
+        if matches!(self.view, ContentView::TextPreview { .. }) {
+            let (section_id, local_entry_id, path, filename) = match &mut self.view {
+                ContentView::TextPreview {
+                    section_id,
+                    local_entry_id,
+                    scroll,
+                    path,
+                    filename,
+                    ..
+                } => match key.code {
+                    KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                        if let ContentView::TextPreview {
                             section_id,
                             section_name,
                             module,
-                            scroll: 0,
                             selected_file,
-                            loading_page: false,
-                        };
+                            ..
+                        } = std::mem::replace(&mut self.view, ContentView::Outline)
+                            && let Some(module) = module
+                        {
+                            self.view = ContentView::Detail {
+                                section_id,
+                                section_name,
+                                module,
+                                scroll: 0,
+                                selected_file,
+                                loading_page: false,
+                            };
+                        }
+                        return;
                     }
-                }
-                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(12),
-                KeyCode::PageDown => *scroll = scroll.saturating_add(12),
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *scroll = scroll.saturating_sub(1);
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *scroll = scroll.saturating_add(1);
+                        return;
+                    }
+                    KeyCode::PageUp => {
+                        *scroll = scroll.saturating_sub(12);
+                        return;
+                    }
+                    KeyCode::PageDown => {
+                        *scroll = scroll.saturating_add(12);
+                        return;
+                    }
+                    _ => (*section_id, *local_entry_id, path.clone(), filename.clone()),
+                },
+                _ => return,
+            };
+
+            match key.code {
                 KeyCode::Char('e') => {
-                    self.pending_editor = Some(path.clone());
+                    self.pending_editor = Some(path);
                 }
-                KeyCode::Char('o') => {
-                    let target = path.to_string_lossy().into_owned();
-                    let name = filename.clone();
-                    match downloads::open_with_xdg(&target) {
-                        Ok(()) => self.status = format!("Opened {name}"),
-                        Err(err) => self.status = format!("xdg-open failed: {err}"),
+                KeyCode::Char('p') => {
+                    if let Some(entry_id) = local_entry_id {
+                        self.open_or_link_companion_pdf(section_id, entry_id, false);
                     }
                 }
+                KeyCode::Char('P') => {
+                    if let Some(entry_id) = local_entry_id {
+                        self.open_or_link_companion_pdf(section_id, entry_id, true);
+                    }
+                }
+                KeyCode::Char('o') => match downloads::open_with_xdg(&path.to_string_lossy()) {
+                    Ok(()) => self.status = format!("Opened {filename}"),
+                    Err(err) => self.status = format!("xdg-open failed: {err}"),
+                },
                 _ => {}
             }
             return;
@@ -1526,11 +1715,29 @@ impl App {
                         .clone()
                         .unwrap_or_else(|| "~/".into());
                     self.add_local_modal = Some(AddLocalModal {
-                        section_id,
-                        section_name,
+                        mode: LocalModalMode::AttachFile {
+                            section_id,
+                            section_name,
+                        },
                         input: initial,
                         hint: "Tab to autocomplete paths, Enter to attach".into(),
                     });
+                }
+            }
+            KeyCode::Char('p') if count > 0 => {
+                if let Some(OutlineRow::LocalFile {
+                    section_id, entry, ..
+                }) = self.selected_row.selected().and_then(|idx| rows.get(idx))
+                {
+                    self.open_or_link_companion_pdf(*section_id, entry.id, false);
+                }
+            }
+            KeyCode::Char('P') if count > 0 => {
+                if let Some(OutlineRow::LocalFile {
+                    section_id, entry, ..
+                }) = self.selected_row.selected().and_then(|idx| rows.get(idx))
+                {
+                    self.open_or_link_companion_pdf(*section_id, entry.id, true);
                 }
             }
             KeyCode::Char('e') if count > 0 => {
@@ -2284,9 +2491,19 @@ impl App {
                             Style::new().fg(chrome.accent)
                         };
                         let expanded = paths::expand_tilde(&entry.path);
+                        let pdf_tag = match &entry.pdf_path {
+                            Some(pdf) if paths::expand_tilde(pdf).is_file() => "PDF · ",
+                            Some(_) => "PDF missing · ",
+                            None => "",
+                        };
                         let meta = match fs::metadata(&expanded) {
-                            Ok(m) => format!("local · {}", format_bytes(m.len())),
-                            Err(_) => "local · missing".to_owned(),
+                            Ok(m) => format!("local · {pdf_tag}{}", format_bytes(m.len())),
+                            Err(_) => format!("local · {pdf_tag}missing"),
+                        };
+                        let meta_style = if !pdf_tag.is_empty() && !pdf_tag.contains("missing") {
+                            Style::new().fg(chrome.accent)
+                        } else {
+                            Style::new().fg(chrome.muted)
                         };
                         let line = right_aligned_line(
                             vec![
@@ -2295,7 +2512,7 @@ impl App {
                                 Span::styled("[LOC ] ", badge_style),
                                 Span::styled(entry.name.clone(), title_style),
                             ],
-                            Span::styled(meta, Style::new().fg(chrome.muted)),
+                            Span::styled(meta, meta_style),
                             row_width,
                         );
                         ListItem::new(line).style(style)
@@ -2327,11 +2544,11 @@ impl App {
         } else if matches!(self.view, ContentView::ImagePreview { .. }) {
             "o Open externally   Esc/← Back   q Quit"
         } else if matches!(self.view, ContentView::TextPreview { .. }) {
-            "↑↓ Scroll   e Edit ($EDITOR)   o Open externally   Esc/← Back   q Quit"
+            "↑↓ Scroll   e Edit   p Open/Link PDF   P Set PDF   o External   Esc/← Back   q Quit"
         } else if matches!(self.view, ContentView::Detail { .. }) {
             "↑↓ Move   Enter Open   o External   d Download   D All   x Done   Esc/← Back   q Quit"
         } else if self.focus == Focus::Content {
-            "↑↓ Move   Enter Open   a Add local   e Edit   d Download   x Done   Space Fold   ← Courses   q Quit"
+            "↑↓ Move   Enter Open   a Add local   p/P PDF   e Edit   d Download   x Done   Space Fold   q Quit"
         } else {
             "↑↓ Move   →/Enter Course   r Refresh   H Hidden   / Filter   t Settings   q Quit"
         };
@@ -2630,7 +2847,14 @@ fn render_add_local_modal(frame: &mut Frame, area: Rect, modal: &AddLocalModal, 
     );
     frame.render_widget(Clear, popup);
 
-    let title = format!(" Attach local file — {} ", modal.section_name);
+    let title = match &modal.mode {
+        LocalModalMode::AttachFile { section_name, .. } => {
+            format!(" Attach local file — {section_name} ")
+        }
+        LocalModalMode::AttachPdf { entry_name, .. } => {
+            format!(" Link companion PDF — {entry_name} ")
+        }
+    };
     let block = Block::bordered()
         .title(title)
         .style(chrome.panel())
@@ -2798,6 +3022,7 @@ pub async fn run(mut app: App) -> Result<(), String> {
                         *content = updated;
                     }
                     app.status = format!("Returned from editor ({})", editor_path.display());
+                    app.refresh_companion_pdf_for_path(&editor_path);
                 }
                 Err(err) => app.status = err,
             }

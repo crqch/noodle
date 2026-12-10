@@ -14,6 +14,8 @@ pub struct LocalEntry {
     pub id: u64,
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -136,16 +138,37 @@ impl LocalState {
             });
 
         let id = self.next_local_id();
+        let pdf_path = detect_companion_pdf(trimmed);
         let entry = LocalEntry {
             id,
             name,
             path: trimmed.to_owned(),
+            pdf_path,
         };
         self.local_files
             .entry(section_id)
             .or_default()
             .push(entry.clone());
         entry
+    }
+
+    pub fn set_local_pdf(
+        &mut self,
+        section_id: u64,
+        entry_id: u64,
+        pdf_path: Option<String>,
+    ) -> bool {
+        let Some(entries) = self.local_files.get_mut(&section_id) else {
+            return false;
+        };
+        let Some(entry) = entries.iter_mut().find(|e| e.id == entry_id) else {
+            return false;
+        };
+        entry.pdf_path = pdf_path.and_then(|p| {
+            let trimmed = p.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        true
     }
 
     pub fn remove_local_entry(&mut self, section_id: u64, entry_id: u64) -> bool {
@@ -186,6 +209,24 @@ impl LocalState {
 
 fn state_path() -> Option<PathBuf> {
     paths::data_dir().map(|dir| dir.join("state.json"))
+}
+
+pub fn is_typst_or_latex(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    lower.ends_with(".typ") || lower.ends_with(".tex")
+}
+
+/// If `raw_path` is a `.typ` or `.tex` file and a sibling `.pdf` with the same stem
+/// exists on disk, returns that sibling path (preserving any `~/` prefix).
+pub fn detect_companion_pdf(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if !is_typst_or_latex(trimmed) {
+        return None;
+    }
+    let stem_len = trimmed.len().checked_sub(4)?;
+    let candidate = format!("{}.pdf", &trimmed[..stem_len]);
+    let expanded = paths::expand_tilde(&candidate);
+    expanded.is_file().then_some(candidate)
 }
 
 #[cfg(test)]
@@ -235,5 +276,35 @@ mod tests {
         assert_eq!(state.local_entries(42).len(), 1);
         assert!(state.remove_local_entry(42, entry.id));
         assert!(state.local_entries(42).is_empty());
+    }
+
+    #[test]
+    fn auto_detects_and_manually_updates_companion_pdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let typ_path = dir.path().join("lista1.typ");
+        let pdf_path = dir.path().join("lista1.pdf");
+        fs::write(&typ_path, "= Lista 1").unwrap();
+        fs::write(&pdf_path, b"%PDF-1.7").unwrap();
+
+        let mut state = LocalState::default();
+        let entry = state.add_local_entry(7, &typ_path.to_string_lossy(), None);
+        assert_eq!(
+            entry.pdf_path.as_deref(),
+            Some(pdf_path.to_string_lossy().as_ref())
+        );
+
+        let custom_pdf = dir
+            .path()
+            .join("compiled.pdf")
+            .to_string_lossy()
+            .into_owned();
+        assert!(state.set_local_pdf(7, entry.id, Some(custom_pdf.clone())));
+        assert_eq!(
+            state.local_entries(7)[0].pdf_path.as_deref(),
+            Some(custom_pdf.as_str())
+        );
+
+        assert!(state.set_local_pdf(7, entry.id, None));
+        assert_eq!(state.local_entries(7)[0].pdf_path, None);
     }
 }
